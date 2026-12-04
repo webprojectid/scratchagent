@@ -1,7 +1,7 @@
 "use client";
 import { uiText as ui, useUiLanguage } from "@/lib/ui-text";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "motion/react";
 import { Loader2 } from "lucide-react";
@@ -9,6 +9,13 @@ import { Shell } from "@/components/brand";
 import { FloatingMedia } from "@/components/floating-media";
 import { CircularCarousel, type CarouselItem } from "@/components/ui/circular-carousel";
 import { getCurrentUser } from "@/lib/current-user";
+import {
+  computeSmoothProgress,
+  formatElapsedTime,
+  resolveDisplayedStageIndex,
+  resolveProgressWindow,
+  type GenerationProgressSnapshot,
+} from "@/lib/generate-progress";
 
 const indonesianStages = [
   { title: "Membaca brief", desc: "Mendeteksi domain produk & konteks awal", tag: "Brief" },
@@ -43,11 +50,44 @@ async function legacyUserQuery(): Promise<string> {
 
 export default function Generate() {
   const language = useUiLanguage();
-  const [step, setStep] = useState(0);
+  const [progressSnapshot, setProgressSnapshot] = useState<GenerationProgressSnapshot | null>(null);
+  const [done, setDone] = useState(false);
+  const [displayPct, setDisplayPct] = useState(6);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [stageElapsedMs, setStageElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const startedAtRef = useRef<number | null>(null);
+  const windowStartedAtRef = useRef<number | null>(null);
+  const windowKeyRef = useRef<string>("");
   const stages = language === "en" ? englishStages : indonesianStages;
   const carouselItems: CarouselItem[] = stages.map((stage, index) => ({ id: String(index + 1), title: stage.title, description: stage.desc, tag: stage.tag }));
   const router = useRouter();
+
+  const progressWindow = useMemo(
+    () => resolveProgressWindow(progressSnapshot, done),
+    [progressSnapshot, done],
+  );
+  const progressWindowKey = `${progressWindow.floor}:${progressWindow.ceiling}:${progressWindow.stageIndices.join(",")}`;
+
+  useEffect(() => {
+    if (error || done) return;
+    const now = Date.now();
+    if (startedAtRef.current === null) startedAtRef.current = now;
+    if (windowKeyRef.current !== progressWindowKey) {
+      windowKeyRef.current = progressWindowKey;
+      windowStartedAtRef.current = now;
+    }
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      const start = startedAtRef.current ?? current;
+      const winStart = windowStartedAtRef.current ?? current;
+      const stageMs = current - winStart;
+      setElapsedMs(current - start);
+      setStageElapsedMs(stageMs);
+      setDisplayPct((prev) => computeSmoothProgress(prev, progressWindow, stageMs));
+    }, 180);
+    return () => window.clearInterval(timer);
+  }, [done, error, progressWindow, progressWindowKey]);
 
   useEffect(() => {
     const brief = sessionStorage.getItem("rv_brief");
@@ -88,23 +128,18 @@ export default function Generate() {
           setError(ui("Pembuatan terhenti. Bagian yang selesai tersimpan dan kuota sudah dikembalikan."));
           return;
         }
-        const activeStage = pj.generationProgress?.activeStage as string | null | undefined;
-        const stageIndex: Record<string, number> = {
-          discovery: 0,
-          outline: 2,
-          subfeatures: 3,
-          architecture: 5,
-          database: 6,
-          requirements: 8,
-          review: 8,
-          tasks: 9,
-          diagram: 6,
-        };
-        if (activeStage && activeStage in stageIndex) setStep(stageIndex[activeStage]);
+        if (pj.generationProgress) {
+          setProgressSnapshot({
+            activeStage: pj.generationProgress.activeStage ?? null,
+            completedSections: Array.isArray(pj.generationProgress.completedSections) ? pj.generationProgress.completedSections : [],
+            completedCount: typeof pj.generationProgress.completedCount === "number" ? pj.generationProgress.completedCount : 0,
+            tier: pj.generationProgress.tier === "pro" ? "pro" : "free",
+          });
+        }
         if ((pj.features ?? []).length > 0) {
           cleanup();
-          setStep(englishStages.length);
-          setTimeout(() => router.push(`/project/${planId}`), 400);
+          setDone(true);
+          setTimeout(() => router.push(`/project/${planId}`), 450);
           return;
         }
       } catch {
@@ -192,8 +227,12 @@ export default function Generate() {
     };
   }, [language, router]);
 
-  const currentStage = Math.min(Math.floor(step), stages.length - 1);
-  const pct = step >= stages.length ? 100 : Math.min(92, Math.max(4, Math.round(((step + 1) / stages.length) * 100)));
+  const effectivePct = done ? 100 : displayPct;
+  const currentStage = done
+    ? stages.length - 1
+    : Math.min(stages.length - 1, resolveDisplayedStageIndex(progressWindow.stageIndices, stageElapsedMs));
+  const pct = done ? 100 : Math.min(99, Math.max(6, Math.round(effectivePct)));
+  const barScale = Math.min(1, Math.max(0.06, effectivePct / 100));
 
   return (
     <Shell back="/new/prefs" sidebar={false}>
@@ -207,27 +246,43 @@ export default function Generate() {
           </div>
         ) : (
           <>
-            <div className="mx-auto mt-6 flex w-full max-w-xl items-center text-sm text-slate-400">
-              <span>{pct}%</span>
+            <div className="mx-auto mt-6 flex w-full max-w-xl items-center justify-between text-sm text-slate-400">
+              <span className="font-mono tabular-nums text-slate-200">{pct}%</span>
+              <span className="font-mono text-xs tabular-nums text-slate-400">{formatElapsedTime(elapsedMs)}</span>
             </div>
 
-            <div className="mx-auto mt-2 h-1.5 w-full max-w-xl overflow-hidden rounded-full bg-white/10">
-              <motion.div
-                animate={{ width: `${pct}%` }}
-                transition={{ ease: "easeOut", duration: 0.4 }}
-                className="relative h-full bg-[#74FA6A]"
+            <div
+              role="progressbar"
+              aria-valuenow={pct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label={stages[currentStage].desc}
+              className="mx-auto mt-2 h-1.5 w-full max-w-xl overflow-hidden rounded-full bg-white/10"
+            >
+              <div
+                style={{
+                  transform: `scaleX(${barScale})`,
+                  transformOrigin: "left center",
+                  transition: "transform 480ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }}
+                className="relative h-full w-full overflow-hidden rounded-full bg-[#74FA6A] will-change-transform"
               >
                 <motion.div
-                  animate={{ x: ["-100%", "200%"] }}
-                  transition={{ repeat: Infinity, duration: 1.2, ease: "easeInOut" }}
-                  className="absolute inset-0 w-1/3 bg-gradient-to-r from-transparent via-white/60 to-transparent"
+                  animate={{ x: ["-100%", "220%"] }}
+                  transition={{ repeat: Infinity, duration: 1.5, ease: "linear" }}
+                  className="absolute inset-0 w-1/3 bg-gradient-to-r from-transparent via-white/55 to-transparent"
                 />
-              </motion.div>
+              </div>
             </div>
 
-            <div className="mx-auto mt-5 flex w-full max-w-xl items-center gap-3 text-sm text-slate-300">
-              <Loader2 className="size-4 animate-spin text-[#74FA6A]" />
-              <motion.span key={currentStage} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }}>
+            <div className="mx-auto mt-5 flex w-full max-w-xl items-center gap-3 text-sm text-slate-300" aria-live="polite">
+              <Loader2 className="size-4 shrink-0 animate-spin text-[#74FA6A]" />
+              <motion.span
+                key={currentStage}
+                initial={{ opacity: 0, y: 4 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+              >
                 {stages[currentStage].desc}
               </motion.span>
             </div>

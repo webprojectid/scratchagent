@@ -133,11 +133,11 @@ export function TestimonialsSection({ lang = "en" }: { lang?: "id" | "en" }) {
           freezes mid-track (no snap-back) and resumes from the same pixel. */}
       <div
         className="testimonials-track relative mt-12 w-full overflow-hidden"
+        style={{
+          maskImage: "linear-gradient(to right, transparent, black 7%, black 93%, transparent)",
+          WebkitMaskImage: "linear-gradient(to right, transparent, black 7%, black 93%, transparent)",
+        }}
       >
-        {/* Soft edge blur gradients */}
-        <div className="pointer-events-none absolute inset-y-0 left-0 z-20 w-16 bg-gradient-to-r from-[#0A0A0A] to-transparent md:w-32" />
-        <div className="pointer-events-none absolute inset-y-0 right-0 z-20 w-16 bg-gradient-to-l from-[#0A0A0A] to-transparent md:w-32" />
-
         <div className="bp-marquee flex w-max gap-5 py-4">
           {repeatedTestimonials.map((item, idx) => (
             <div

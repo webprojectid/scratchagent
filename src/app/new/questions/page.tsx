@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ArrowLeft, ArrowRight, Check, AlignLeft } from "lucide-react";
 import { CLARIFY_QUESTIONS } from "@/lib/clarify-questions";
-import { getCurrentUser } from "@/lib/current-user";
+import { useCurrentUser } from "@/lib/current-user";
 import { SetupFrame } from "../_components/setup-frame";
 import styles from "../_components/planning.module.css";
 
@@ -20,11 +20,12 @@ export default function QuestionsPage() {
   const language = useUiLanguage();
   const router = useRouter();
   const reducedMotion = useReducedMotion();
+  const { user, loading } = useCurrentUser();
   const [answers, setAnswers] = useState<Record<number, AnswerValue>>({});
   const [step, setStep] = useState(0);
   const [direction, setDirection] = useState(1);
-  const [authed, setAuthed] = useState(false);
   const [brief, setBrief] = useState("");
+  const [briefChecked, setBriefChecked] = useState(false);
   const [error, setError] = useState("");
   const [leaving, setLeaving] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -33,22 +34,30 @@ export default function QuestionsPage() {
 
   useEffect(() => {
     let active = true;
-    async function initialize() {
+    queueMicrotask(() => {
+      if (!active) return;
       try {
         const storedBrief = sessionStorage.getItem("rv_brief");
-        if (!storedBrief) { router.replace("/new"); return; }
-        const user = await getCurrentUser();
-        if (!active) return;
-        if (!user) { router.replace("/login"); return; }
+        if (!storedBrief) {
+          router.replace("/new");
+          return;
+        }
         setBrief(storedBrief);
-        setAuthed(true);
+        setBriefChecked(true);
       } catch {
-        if (active) setError(ui("Detail proyek belum bisa dibuka. Periksa koneksi dan izinkan penyimpanan browser, lalu coba lagi."));
+        setError(ui("Detail proyek belum bisa dibuka. Periksa koneksi dan izinkan penyimpanan browser, lalu coba lagi."));
       }
-    }
-    void initialize();
+    });
     return () => { active = false; };
   }, [router, retry]);
+
+  useEffect(() => {
+    if (!loading && !user) {
+      router.replace("/login");
+    }
+  }, [loading, user, router]);
+
+  const authed = !!user && briefChecked;
 
   const q = questions[step];
   const value = answers[step];

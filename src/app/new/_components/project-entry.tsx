@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { ArrowUp } from "lucide-react";
 import { motion } from "motion/react";
 import { SetupFrame } from "./setup-frame";
-import { getCurrentUser } from "@/lib/current-user";
+import { useCurrentUser } from "@/lib/current-user";
 import { restoreSoftwareDraft } from "@/lib/software-draft";
 import { useLang } from "@/lib/lang";
 import styles from "./planning.module.css";
@@ -40,24 +40,36 @@ export function ProjectEntry() {
   const language = useLang();
   const t = (en: string, id: string) => language === "en" ? en : id;
   const router = useRouter();
+  const { user, loading } = useCurrentUser();
   const [brief, setBrief] = useState("");
-  const [name, setName] = useState("");
-  const [ready, setReady] = useState(false);
+  const [showChecking, setShowChecking] = useState(false);
   const [error, setError] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     let active = true;
-    void getCurrentUser({ fresh: true }).then(user => {
+    queueMicrotask(() => {
       if (!active) return;
-      if (!user) { router.replace("/login"); return; }
-      setName(user.name?.trim().split(/\s+/)[0] ?? "");
       try { setBrief(restoreSoftwareDraft(sessionStorage)); }
       catch { setError("Browser storage is unavailable."); }
-      setReady(true);
-    }).catch(() => { if (active) setError("Sign-in could not be checked. Reload to try again."); });
+    });
     return () => { active = false; };
-  }, [router]);
+  }, []);
+
+  useEffect(() => {
+    if (!loading && !user) {
+      router.replace("/login");
+    }
+  }, [loading, user, router]);
+
+  useEffect(() => {
+    if (user || !loading) return;
+    const timer = window.setTimeout(() => setShowChecking(true), 250);
+    return () => window.clearTimeout(timer);
+  }, [loading, user]);
+
+  const ready = !!user;
+  const name = user?.name?.trim().split(/\s+/)[0] ?? "";
 
   function continueSetup(event: React.FormEvent) {
     event.preventDefault();
@@ -82,10 +94,12 @@ export function ProjectEntry() {
 
   return <SetupFrame stage="idea">
     {!ready ? <section className={styles.ideaLayout} aria-live="polite">
-      <div className={styles.ideaStatus}>
-        <span className={styles.loadingMark} aria-hidden="true" />
-        <p>{error || t("Checking your session…", "Memeriksa sesi…")}</p>
-      </div>
+      {(showChecking || error) && (
+        <div className={styles.ideaStatus}>
+          <span className={styles.loadingMark} aria-hidden="true" />
+          <p>{error || t("Checking your session…", "Memeriksa sesi…")}</p>
+        </div>
+      )}
     </section> : <div className={styles.ideaLayout}>
       <motion.div className={styles.ideaIntro} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}>
         <p className={styles.ideaScope}>{t("Software & Apps", "Software & Apps")}</p>

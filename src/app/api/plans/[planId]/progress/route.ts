@@ -71,6 +71,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ plan
       completedSections,
       completedCount: Object.keys(generationWork.checkpoint.entries).length,
       attempt: generationFailure?.attempts ?? 0,
+      tier: plan.tier ?? "free",
     } : null,
     status: plan.status,
     title: plan.title,

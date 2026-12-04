@@ -52,9 +52,14 @@ function StackMarquee() {
   useUiLanguage();
   const repeated = (row: typeof stackRows[number]) => [...row, ...row, ...row];
 
-  return <section className="landing-stack relative mx-auto w-[calc(100%-28px)] max-w-[1300px] overflow-hidden bg-[linear-gradient(to_bottom,rgba(10,10,10,0),rgba(10,10,10,0.72)_26%,#0A0A0A_78%)]" aria-label="Scratch Agent stack">
-    <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-24 bg-gradient-to-r from-[#0A0A0A] to-transparent md:w-48" />
-    <div className="pointer-events-none absolute inset-y-0 right-0 z-10 w-24 bg-gradient-to-l from-[#0A0A0A] to-transparent md:w-48" />
+  return <section
+    className="landing-stack relative mx-auto w-[calc(100%-28px)] max-w-[1300px] overflow-hidden"
+    style={{
+      maskImage: "linear-gradient(to right, transparent, black 10%, black 90%, transparent)",
+      WebkitMaskImage: "linear-gradient(to right, transparent, black 10%, black 90%, transparent)",
+    }}
+    aria-label="Scratch Agent stack"
+  >
     <div className="stack-row"><div className="stack-track stack-track-right">{[0, 1].map((copy) => <div key={copy} className="stack-group">{repeated(stackRows[0]).map((item, i) => <span key={`${item.name}-${i}`} className="stack-brand"><img src={`https://cdn.simpleicons.org/${item.slug}/B7C8B9`} alt="" />{item.name}</span>)}</div>)}</div></div>
     <div className="stack-row mt-5"><div className="stack-track stack-track-left">{[0, 1].map((copy) => <div key={copy} className="stack-group">{repeated(stackRows[1]).map((item, i) => <span key={`${item.name}-${i}`} className="stack-brand"><img src={`https://cdn.simpleicons.org/${item.slug}/B7C8B9`} alt="" />{item.name}</span>)}</div>)}</div></div>
   </section>;

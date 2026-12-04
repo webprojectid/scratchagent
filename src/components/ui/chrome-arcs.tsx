@@ -38,8 +38,9 @@ const VIEW_Y = 984
 // How far the light sways each loop, and how far the pointer can pull it (reference px).
 const SWAY = 26
 const PULL = 0.42
-// Device pixels per frame at most; larger screens render at a lower pixel ratio.
-const MAX_PIXELS = 2560 * 1600
+// Device pixels per frame at most; smooth metallic arcs look identical at lower
+// internal resolution while cutting GPU fragment shader cost ~7x for fast page load.
+const MAX_PIXELS = 960 * 600
 
 const VERT = `
 attribute vec2 aPos;
@@ -269,6 +270,7 @@ export function ChromeArcs({
   const rootRef = React.useRef<HTMLDivElement>(null)
   const canvasRef = React.useRef<HTMLCanvasElement>(null)
   const [fallback, setFallback] = React.useState(false)
+  const [ready, setReady] = React.useState(false)
   // Pointer x in reference px plus hover flag, read by the render loop.
   const pointer = React.useRef({ x: 0, on: 0 })
   const kick = React.useRef<() => void>(() => {})
@@ -278,118 +280,162 @@ export function ChromeArcs({
   React.useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const gl = canvas.getContext("webgl", { alpha: false, antialias: false, depth: false, stencil: false })
-    if (!gl) {
-      setFallback(true)
-      return
-    }
+    let cancelled = false
+    let cleanup: (() => void) | undefined
 
-    const prog = gl.createProgram()!
-    const vs = compile(gl, gl.VERTEX_SHADER, VERT)
-    const fs = compile(gl, gl.FRAGMENT_SHADER, FRAG)
-    gl.attachShader(prog, vs)
-    gl.attachShader(prog, fs)
-    gl.linkProgram(prog)
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      setFallback(true)
-      return
-    }
-    gl.useProgram(prog)
-
-    const buf = gl.createBuffer()
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf)
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
-    const loc = gl.getAttribLocation(prog, "aPos")
-    gl.enableVertexAttribArray(loc)
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
-
-    const u = (n: string) => gl.getUniformLocation(prog, n)
-    const uRes = u("uRes"), uView = u("uView"), uMotion = u("uMotion"), uTint = u("uTint"), uSeed = u("uSeed")
-
-    const probe = document.createElement("canvas")
-    probe.width = probe.height = 1
-    gl.uniformMatrix3fv(uTint, false, tintMatrix(tint, probe.getContext("2d", { willReadFrequently: true })))
-
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    const moving = !reduce && speed > 0
-    let cw = 0, ch = 0, ref = 1
-    const resize = () => {
-      const r = canvas.getBoundingClientRect()
-      const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(MAX_PIXELS / Math.max(r.width * r.height, 1)))
-      cw = Math.max(1, Math.round(r.width * dpr))
-      ch = Math.max(1, Math.round(r.height * dpr))
-      if (canvas.width !== cw || canvas.height !== ch) {
-        canvas.width = cw
-        canvas.height = ch
+    const mountGl = () => {
+      if (cancelled) return
+      const gl = canvas.getContext("webgl", { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: "low-power" })
+      if (!gl) {
+        setFallback(true)
+        return
       }
-      scale.current = viewScale(r.width, r.height)
-      ref = (scale.current * r.width) / cw
-      gl.viewport(0, 0, cw, ch)
-      kick.current()
+
+      const prog = gl.createProgram()!
+      const vs = compile(gl, gl.VERTEX_SHADER, VERT)
+      const fs = compile(gl, gl.FRAGMENT_SHADER, FRAG)
+      gl.attachShader(prog, vs)
+      gl.attachShader(prog, fs)
+      gl.linkProgram(prog)
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        setFallback(true)
+        return
+      }
+      gl.useProgram(prog)
+
+      const buf = gl.createBuffer()
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
+      const loc = gl.getAttribLocation(prog, "aPos")
+      gl.enableVertexAttribArray(loc)
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
+
+      const u = (n: string) => gl.getUniformLocation(prog, n)
+      const uRes = u("uRes"), uView = u("uView"), uMotion = u("uMotion"), uTint = u("uTint"), uSeed = u("uSeed")
+
+      const probe = document.createElement("canvas")
+      probe.width = probe.height = 1
+      gl.uniformMatrix3fv(uTint, false, tintMatrix(tint, probe.getContext("2d", { willReadFrequently: true })))
+
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      const moving = !reduce && speed > 0
+      const maxDpr = interactive ? 1.5 : 1.15
+      const minFrameGapMs = interactive ? 16 : 33
+      let cw = 0, ch = 0, ref = 1
+      const resize = () => {
+        const r = canvas.getBoundingClientRect()
+        const dpr = Math.min(window.devicePixelRatio || 1, maxDpr, Math.sqrt(MAX_PIXELS / Math.max(r.width * r.height, 1)))
+        cw = Math.max(1, Math.round(r.width * dpr))
+        ch = Math.max(1, Math.round(r.height * dpr))
+        if (canvas.width !== cw || canvas.height !== ch) {
+          canvas.width = cw
+          canvas.height = ch
+        }
+        scale.current = viewScale(r.width, r.height)
+        ref = (scale.current * r.width) / cw
+        gl.viewport(0, 0, cw, ch)
+        kick.current()
+      }
+      const ro = new ResizeObserver(resize)
+      ro.observe(canvas)
+      resize()
+
+      const shift: Spring = { x: 0, v: 0 }
+      const hover: Spring = { x: 0, v: 0 }
+      let raf = 0
+      let visible = true
+      let pageVisible = document.visibilityState !== "hidden"
+      let last = -1
+      let lastDraw = -1
+      let clock = 0
+      let painted = false
+      const start = performance.now()
+      const io = new IntersectionObserver(([e]) => {
+        visible = e.isIntersecting
+        if (visible && pageVisible && !raf) raf = requestAnimationFrame(frame)
+      })
+      io.observe(canvas)
+      const onVis = () => {
+        pageVisible = document.visibilityState !== "hidden"
+        if (visible && pageVisible && !raf) raf = requestAnimationFrame(frame)
+      }
+      document.addEventListener("visibilitychange", onVis)
+
+      function frame(now: number) {
+        raf = 0
+        if (!visible || !pageVisible) return
+        if (lastDraw >= 0 && now - lastDraw < minFrameGapMs) {
+          if (moving) raf = requestAnimationFrame(frame)
+          return
+        }
+        const dt = last < 0 ? 0 : Math.min(Math.max(now - last, 0) / 1000, 1 / 20)
+        last = now
+        lastDraw = now
+        // The flow follows wall time, so a dropped frame never slows it down.
+        if (moving) clock = ((now - start) / 1000) * speed
+        const lap = (((clock / LOOP) % 1) + 1) % 1
+
+        // The pointer pulls the light line towards itself; the streaks slide along the arcs.
+        const p = pointer.current
+        const on = interactive ? p.on : 0
+        step(shift, on ? (p.x - 537) * PULL : 0, dt, 4)
+        step(hover, on, dt, 5)
+        // The light sways once per loop, starting from rest so the still frame is the reference.
+        const sway = moving ? SWAY * Math.sin(TAU * lap) : 0
+
+        gl!.uniform2f(uRes, cw, ch)
+        gl!.uniform4f(uView, VIEW_X, VIEW_Y, ref, Math.max(rings, 0.1))
+        gl!.uniform3f(uMotion, lap, sway + shift.x, intensity * (1 + 0.08 * Math.max(hover.x, 0)))
+        gl!.uniform1f(uSeed, moving ? Math.floor(clock * 30) % 97 : 0)
+        gl!.drawArrays(gl!.TRIANGLES, 0, 3)
+
+        if (!painted) {
+          painted = true
+          setReady(true)
+        }
+
+        const settled = Math.abs(shift.v) + Math.abs(hover.v) + Math.abs(hover.x - on) < 1e-3
+        if (visible && pageVisible && (moving || !settled)) raf = requestAnimationFrame(frame)
+      }
+      kick.current = () => {
+        if (visible && pageVisible && !raf) raf = requestAnimationFrame(frame)
+      }
+      raf = requestAnimationFrame(frame)
+
+      const lost = (e: Event) => {
+        e.preventDefault()
+        setFallback(true)
+      }
+      canvas.addEventListener("webglcontextlost", lost)
+
+      cleanup = () => {
+        cancelAnimationFrame(raf)
+        io.disconnect()
+        ro.disconnect()
+        document.removeEventListener("visibilitychange", onVis)
+        kick.current = () => {}
+        canvas.removeEventListener("webglcontextlost", lost)
+        gl.deleteProgram(prog)
+        gl.deleteShader(vs)
+        gl.deleteShader(fs)
+        gl.deleteBuffer(buf)
+      }
     }
-    const ro = new ResizeObserver(resize)
-    ro.observe(canvas)
-    resize()
 
-    const shift: Spring = { x: 0, v: 0 }
-    const hover: Spring = { x: 0, v: 0 }
-    let raf = 0
-    let visible = true
-    let last = -1
-    let clock = 0
-    const start = performance.now()
-    const io = new IntersectionObserver(([e]) => {
-      visible = e.isIntersecting
-      if (visible && !raf) raf = requestAnimationFrame(frame)
-    })
-    io.observe(canvas)
-
-    function frame(now: number) {
-      raf = 0
-      const dt = last < 0 ? 0 : Math.min(Math.max(now - last, 0) / 1000, 1 / 20)
-      last = now
-      // The flow follows wall time, so a dropped frame never slows it down.
-      if (moving) clock = ((now - start) / 1000) * speed
-      const lap = (((clock / LOOP) % 1) + 1) % 1
-
-      // The pointer pulls the light line towards itself; the streaks slide along the arcs.
-      const p = pointer.current
-      const on = interactive ? p.on : 0
-      step(shift, on ? (p.x - 537) * PULL : 0, dt, 4)
-      step(hover, on, dt, 5)
-      // The light sways once per loop, starting from rest so the still frame is the reference.
-      const sway = moving ? SWAY * Math.sin(TAU * lap) : 0
-
-      gl!.uniform2f(uRes, cw, ch)
-      gl!.uniform4f(uView, VIEW_X, VIEW_Y, ref, Math.max(rings, 0.1))
-      gl!.uniform3f(uMotion, lap, sway + shift.x, intensity * (1 + 0.08 * Math.max(hover.x, 0)))
-      gl!.uniform1f(uSeed, moving ? Math.floor(clock * 30) % 97 : 0)
-      gl!.drawArrays(gl!.TRIANGLES, 0, 3)
-
-      const settled = Math.abs(shift.v) + Math.abs(hover.v) + Math.abs(hover.x - on) < 1e-3
-      if (visible && (moving || !settled)) raf = requestAnimationFrame(frame)
+    const ric = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void })
+    let idleId: number | undefined
+    let timerId: number | undefined
+    if (typeof ric.requestIdleCallback === "function") {
+      idleId = ric.requestIdleCallback(mountGl, { timeout: 120 })
+    } else {
+      timerId = window.setTimeout(mountGl, 50)
     }
-    kick.current = () => {
-      if (visible && !raf) raf = requestAnimationFrame(frame)
-    }
-    raf = requestAnimationFrame(frame)
-
-    const lost = (e: Event) => {
-      e.preventDefault()
-      setFallback(true)
-    }
-    canvas.addEventListener("webglcontextlost", lost)
 
     return () => {
-      cancelAnimationFrame(raf)
-      io.disconnect()
-      ro.disconnect()
-      kick.current = () => {}
-      canvas.removeEventListener("webglcontextlost", lost)
-      gl.deleteProgram(prog)
-      gl.deleteShader(vs)
-      gl.deleteShader(fs)
-      gl.deleteBuffer(buf)
+      cancelled = true
+      if (idleId !== undefined && typeof ric.cancelIdleCallback === "function") ric.cancelIdleCallback(idleId)
+      if (timerId !== undefined) window.clearTimeout(timerId)
+      cleanup?.()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [speed, rings, tintKey, intensity, interactive, fallback])
@@ -430,7 +476,16 @@ export function ChromeArcs({
         <canvas
           ref={canvasRef}
           aria-hidden="true"
-          style={{ position: "absolute", inset: 0, width: "100%", height: "100%", display: "block", pointerEvents: "none" }}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            display: "block",
+            pointerEvents: "none",
+            opacity: ready ? 1 : 0,
+            transition: "opacity 420ms ease-out",
+          }}
         />
       )}
       {children ? (

@@ -27,6 +27,12 @@ import * as contracts from "../src/lib/generation-contract";
 import { LLMStreamInterruptedError, parseLLMResponse } from "../src/lib/sse-parser";
 import { renderProductSpec } from "../src/lib/product-document";
 import { renderPrdMd } from "../src/lib/zip";
+import {
+  computeSmoothProgress,
+  formatElapsedTime,
+  resolveDisplayedStageIndex,
+  resolveProgressWindow,
+} from "../src/lib/generate-progress";
 import type { GenerateResult } from "../src/lib/generate";
 import type { Plan } from "../src/lib/types";
 
@@ -897,6 +903,8 @@ test("architecture Mermaid extraction and calendar-day phrasing avoid false-posi
     paragraphs: [
       "Browser calls API.",
       "API writes to PostgreSQL.\n\n```mermaid\nflowchart TD\n  Browser --> API --> DB\n```",
+      "",
+      "   ",
     ],
   }) as { paragraphs: string[]; mermaid?: string };
   assert.equal(adapted.paragraphs.length, 2);
@@ -942,4 +950,30 @@ test("architecture Mermaid extraction and calendar-day phrasing avoid false-posi
   assert.equal(normalizedDiscovery.metrics.length, 5);
   assert.equal(normalizedDiscovery.risks.length, 8);
   assert.equal(normalizedDiscovery.entities[0].fields.length, 16);
+});
+
+test("generate progress window glides monotonically across Free and Pro waves without freezing or moving backward", () => {
+  const freeWave1 = resolveProgressWindow({ activeStage: "discovery", completedSections: [], completedCount: 0, tier: "free" }, false);
+  const p0 = computeSmoothProgress(6, freeWave1, 0);
+  const p15 = computeSmoothProgress(p0, freeWave1, 15_000);
+  const p45 = computeSmoothProgress(p15, freeWave1, 45_000);
+  assert.ok(p15 > p0 && p45 > p15, `Expected smooth monotonic rise: ${p0} -> ${p15} -> ${p45}`);
+  assert.ok(p45 <= freeWave1.ceiling, "Never overshoots active wave ceiling");
+
+  // Transition into Wave 2 advances floor smoothly without ever dipping below previous progress
+  const freeWave2 = resolveProgressWindow({ activeStage: "architecture", completedSections: ["discovery", "subfeatures"], completedCount: 2, tier: "free" }, false);
+  const pWave2Start = computeSmoothProgress(p45, freeWave2, 0);
+  assert.ok(pWave2Start >= p45, "Never moves backward on stage transition");
+
+  // Pro tracks 4 waves distinctly and hits 100% on completion
+  const proWave3 = resolveProgressWindow({ activeStage: "subfeatures", completedSections: ["discovery", "outline", "subfeatures"], completedCount: 3, tier: "pro" }, false);
+  assert.ok(proWave3.floor >= 44 && proWave3.ceiling <= 70);
+  const doneWindow = resolveProgressWindow({ activeStage: "database", completedSections: [], completedCount: 5, tier: "pro" }, true);
+  assert.equal(computeSmoothProgress(88, doneWindow, 0), 100);
+
+  // Caption cycles across active parallel sub-stages and elapsed timer formats mm:ss
+  assert.equal(resolveDisplayedStageIndex([0, 1, 2, 3], 0), 0);
+  assert.equal(resolveDisplayedStageIndex([0, 1, 2, 3], 30_000), 2);
+  assert.equal(resolveDisplayedStageIndex([0, 1, 2, 3], 120_000), 3);
+  assert.equal(formatElapsedTime(65_000), "1:05");
 });

@@ -1,3 +1,16 @@
+.instantBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-color: #090a0a;
+  background-image:
+    radial-gradient(28% 34% at 44% 28%, rgba(255, 240, 218, 0.12), transparent 72%),
+    radial-gradient(32% 28% at 54% 44%, rgba(138, 184, 245, 0.09), transparent 74%),
+    radial-gradient(26% 36% at 40% 62%, rgba(235, 168, 108, 0.08), transparent 74%),
+    linear-gradient(122deg, #090a0a 18%, #131618 46%, #0c0e0f 56%, #171a1c 74%, #090a0a 96%);
+}
+
 .scrim {
   position: fixed;
   inset: 0;

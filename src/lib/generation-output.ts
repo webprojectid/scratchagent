@@ -225,7 +225,11 @@ export function normalizeGenerationOutput(stage: string, input: unknown, relaxed
     }
     for (const key of ['assumptions', 'invariants', 'constraints', 'relationships', 'selesai_bila', 'fungsional', 'non_fungsional', 'steps', 'paragraphs', 'deliverables', 'acceptanceCriteria', 'requirementIds', 'prerequisiteRequirementIds']) {
       if (typeof result[key] === 'string') result[key] = [result[key]];
-      if (Array.isArray(result[key])) result[key] = result[key].map(sentence);
+      if (Array.isArray(result[key])) {
+        result[key] = result[key]
+          .map(sentence)
+          .filter(item => typeof item !== 'string' || item.trim().length > 0);
+      }
     }
     return result;
   };
