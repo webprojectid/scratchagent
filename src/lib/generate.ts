@@ -805,7 +805,7 @@ async function generateFastFreePlan(input: {
       fastSpecSchema,
       `Brief: ${brief}\n${stackHint}${answersBlock}\n\n${styleRule}\nExtract a concise product specification grounded in this brief: short brand title, 1-2 sentence problem, 2-4 audiences, 2-4 outcomes, 4-8 core requirements (R01..R08, 1 sentence each), 1-3 open decisions (no invented numbers), 2-6 core entities with key fields, assumptions, and chosen stack. Format: {"title":"...","problem":"...","audiences":["..."],"outcomes":["..."],"requirements":[{"id":"R01","statement":"..."}],"decisions":[{"id":"D01","topic":"...","status":"open","value":"..."}],"entities":[{"name":"entity_name","fields":["id","..."]}],"assumptions":[],"stack":[]}`,
       usage,
-      { stage: "discovery", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 90_000, fallback: fallbackSpec },
+      { stage: "discovery", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 115_000, fallback: fallbackSpec },
     ).catch(error => {
       if (error instanceof GenerationPaused) throw error;
       console.warn("[generate] fast spec fallback:", error instanceof Error ? error.message : error);
@@ -815,7 +815,7 @@ async function generateFastFreePlan(input: {
       fastFeaturesSchema,
       `${enforcedBrief}\n${stackHint}${answersBlock}\n\n${styleRule}\nDesign ${limits.features[0]} to ${maxFastPhases} distinct workflow phases (features) for this product, with ${limits.subFeatures[0]} to ${limits.subFeatures[0] + 1} concise, testable sub-features per phase (final phase gets ${limits.subFeatures[0] - 1} sub-features because QA is added by server). Keep each description/tujuan to 1 crisp sentence and each selesai_bila list to 2 observable criteria. Tag with R01, R02, etc. Do not invent numbers. Format: {"title":"...","assumptions":[],"stack":[],"features":[{"title":"...","icon":"...","description":"...","tujuan":"...","selesai_bila":["...","..."],"priority":"high","requirement_ids":["R01"],"sub_features":[{"title":"...","tujuan":"...","selesai_bila":["...","..."],"requirement_ids":["R01"]}]}]}`,
       usage,
-      { stage: "subfeatures", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 105_000, fallback: fallbackFeatures },
+      { stage: "subfeatures", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 125_000, fallback: fallbackFeatures },
     ).catch(error => {
       if (error instanceof GenerationPaused) throw error;
       console.warn("[generate] fast features fallback:", error instanceof Error ? error.message : error);
@@ -946,19 +946,19 @@ async function generateFastFreePlan(input: {
       archSchema,
       `Product context: ${context}\n\n${styleRule}\nWrite a concise, product-specific system architecture in 2-3 paragraphs (component responsibilities, end-to-end data flow, auth & error recovery) plus a compact Mermaid flowchart matching the real product components. Return raw Mermaid without backtick fences. Format: {"paragraphs":["...","..."],"mermaid":"flowchart TD\\n..."}`,
       usage,
-      { stage: "architecture", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 90_000, fallback: fallbackSection as () => z.infer<typeof archSchema> },
+      { stage: "architecture", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 140_000, fallback: fallbackSection as () => z.infer<typeof archSchema> },
     ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
     callLlm(
       dbSchema,
-      `Product context: ${context}\n\n${styleRule}\nWrite a concise, product-specific database schema blueprint (3-7 core tables, essential columns with types, keys/constraints, relationships, 3-5 data invariants, and a compact Mermaid erDiagram matching those tables). Return raw Mermaid without backtick fences. Format: {"invariants":["..."],"tables":[{"name":"...","purpose":"...","fields":["id uuid PK"],"constraints":[],"relationships":[],"supporting":false,"requirementIds":["R01"],"parentEntities":[]}],"mermaid":"erDiagram\\n..."}`,
+      `Product context: ${context}\n\n${styleRule}\nWrite a concise, product-specific database schema blueprint (3-6 core tables, 5-8 compact 1-line column declarations with types per table, keys/constraints, relationships, 3-5 data invariants, and a compact Mermaid erDiagram matching those tables). Return raw Mermaid without backtick fences. Format: {"invariants":["..."],"tables":[{"name":"...","purpose":"...","fields":["id uuid PK"],"constraints":[],"relationships":[],"supporting":false,"requirementIds":["R01"],"parentEntities":[]}],"mermaid":"erDiagram\\n..."}`,
       usage,
-      { stage: "database", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 95_000, fallback: fallbackSection as () => z.infer<typeof dbSchema> },
+      { stage: "database", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 155_000, fallback: fallbackSection as () => z.infer<typeof dbSchema> },
     ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
     callLlm(
       reqSchema,
       `Product context: ${context}\n\n${styleRule}\nWrite concise, product-specific user flows (covering every requirement ID and key error paths), 6-10 concrete functional requirements prefixed with [Rxx], 4-6 observable non-functional requirements (no invented numeric SLAs), and 1-sentence rationale per stack item. Format: {"user_flow":[{"title":"...","requirementIds":["R01"],"steps":["..."]}],"requirements":{"fungsional":["[R01] ..."],"non_fungsional":["..."]},"tech_stack":[{"name":"...","desc":"..."}]}`,
       usage,
-      { stage: "requirements", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 90_000, fallback: fallbackSection as () => z.infer<typeof reqSchema> },
+      { stage: "requirements", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 140_000, fallback: fallbackSection as () => z.infer<typeof reqSchema> },
     ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
   ]);
   const fallbackReqs = fallbackRequirements(productSpec, candidates, resolvedStack, language);
