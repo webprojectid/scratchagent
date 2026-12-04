@@ -182,3 +182,170 @@ export function canonicalizeProductFacts(spec: ProductSpec): ProductSpec {
 export function productEvidenceSource(brief: string, spec?: ProductSpec): string {
   return [brief, ...(spec?.requirements.map(requirement => requirement.sourceQuote) ?? []), ...(spec?.decisions.filter(decision => decision.status === "confirmed").map(decision => decision.sourceQuote) ?? [])].join("\n");
 }
+
+const ALIGN_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "into", "over", "each", "only", "when", "will", "must", "can", "are", "was", "has", "have", "not", "all", "per", "use", "via", "also", "then",
+  "yang", "dan", "untuk", "dengan", "dari", "pada", "dalam", "atau", "agar", "bisa", "dapat", "harus", "tidak", "setiap", "oleh", "serta",
+]);
+
+function alignTokens(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.toLowerCase().matchAll(/[\p{L}\p{N}]{3,}/gu)) {
+    const word = match[0];
+    if (ALIGN_STOPWORDS.has(word) || seen.has(word)) continue;
+    seen.add(word);
+    out.push(word);
+  }
+  return out;
+}
+
+function tokenMatchesSet(token: string, set: ReadonlySet<string>, prefixes: ReadonlySet<string>): boolean {
+  if (set.has(token)) return true;
+  return token.length >= 5 && prefixes.has(token.slice(0, 5));
+}
+
+function buildTokenLookup(text: string): { exact: Set<string>; prefixes: Set<string> } {
+  const exact = new Set(alignTokens(text));
+  const prefixes = new Set<string>();
+  for (const token of exact) {
+    if (token.length >= 5) prefixes.add(token.slice(0, 5));
+  }
+  return { exact, prefixes };
+}
+
+function normalizedStatementKey(text: string): string {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+export interface FastAlignableFeature {
+  title: string;
+  description: string;
+  tujuan: string;
+  requirement_ids: string[];
+  sub_features: {
+    title: string;
+    tujuan: string;
+    requirement_ids: string[];
+  }[];
+}
+
+/**
+ * Reconcile parallel Free-tier `discovery` requirements and `subfeatures` phases:
+ * deduplicates identical requirement statements, assigns every canonical requirement
+ * to its single best-matching owning phase by semantic token overlap, creates at most
+ * one unique requirement per uncovered phase (never cloning phase prose 3-4x), and
+ * aligns every sub-feature's requirement_ids to its owning phase.
+ */
+export function alignFastPlanRequirements<F extends FastAlignableFeature>(
+  rawRequirements: readonly ProductSpec["requirements"][number][],
+  features: F[],
+  brief: string,
+): ProductSpec["requirements"] {
+  const seenStatements = new Set<string>();
+  const requirements: ProductSpec["requirements"] = [];
+  for (const req of rawRequirements) {
+    const statement = req.statement.trim().slice(0, 800);
+    const key = normalizedStatementKey(statement);
+    if (!key || seenStatements.has(key)) continue;
+    seenStatements.add(key);
+    requirements.push({
+      ...req,
+      id: `R${String(requirements.length + 1).padStart(2, "0")}`,
+      statement,
+    });
+  }
+
+  if (!features.length) return requirements.slice(0, 30);
+
+  const phaseLookups = features.map((feature) => ({
+    title: buildTokenLookup(feature.title),
+    body: buildTokenLookup(`${feature.description} ${feature.tujuan}`),
+    subs: buildTokenLookup(feature.sub_features.map((sub) => `${sub.title} ${sub.tujuan}`).join(" ")),
+  }));
+
+  const ownedByPhase: ProductSpec["requirements"][number][][] = features.map(() => []);
+  const reqCount = Math.max(1, requirements.length - 1);
+  const maxPhaseIdx = Math.max(0, features.length - 1);
+
+  for (const [reqIndex, req] of requirements.entries()) {
+    const tokens = alignTokens(req.statement);
+    const preferredPhase = Math.round((reqIndex / reqCount) * maxPhaseIdx);
+    let bestPhase = preferredPhase;
+    let bestScore = -1;
+    let bestDistance = Number.POSITIVE_INFINITY;
+
+    for (const [phaseIndex, lookup] of phaseLookups.entries()) {
+      let score = 0;
+      for (const token of tokens) {
+        if (tokenMatchesSet(token, lookup.title.exact, lookup.title.prefixes)) score += 3;
+        else if (tokenMatchesSet(token, lookup.body.exact, lookup.body.prefixes)) score += 1.5;
+        else if (tokenMatchesSet(token, lookup.subs.exact, lookup.subs.prefixes)) score += 1;
+      }
+      const distance = Math.abs(phaseIndex - preferredPhase);
+      if (score > bestScore || (score === bestScore && distance < bestDistance)) {
+        bestScore = score;
+        bestPhase = phaseIndex;
+        bestDistance = distance;
+      }
+    }
+    ownedByPhase[bestPhase].push(req);
+  }
+
+  for (const [phaseIndex, feature] of features.entries()) {
+    if (ownedByPhase[phaseIndex].length > 0) continue;
+    const candidateStatement = (feature.description || feature.tujuan || feature.title).trim().slice(0, 800);
+    const key = normalizedStatementKey(candidateStatement);
+    if (key && !seenStatements.has(key) && requirements.length < 30) {
+      seenStatements.add(key);
+      const created: ProductSpec["requirements"][number] = {
+        id: `R${String(requirements.length + 1).padStart(2, "0")}`,
+        statement: candidateStatement,
+        sourceQuote: brief.slice(0, 800),
+        priority: "must",
+        dependsOn: [],
+        verification: ["success", "failure"],
+      };
+      requirements.push(created);
+      ownedByPhase[phaseIndex].push(created);
+    } else if (requirements.length > 0) {
+      const donorIndex = ownedByPhase.findIndex((list) => list.length >= 2);
+      if (donorIndex >= 0) {
+        const moved = ownedByPhase[donorIndex].pop()!;
+        ownedByPhase[phaseIndex].push(moved);
+      }
+    }
+  }
+
+  for (const [phaseIndex, feature] of features.entries()) {
+    const owned = ownedByPhase[phaseIndex];
+    feature.requirement_ids = owned.length
+      ? owned.map((req) => req.id)
+      : requirements.length
+        ? [requirements[phaseIndex % requirements.length].id]
+        : [];
+    const reqLookups = owned.map((req) => ({ id: req.id, lookup: buildTokenLookup(req.statement) }));
+    for (const sub of feature.sub_features) {
+      if (reqLookups.length <= 1) {
+        sub.requirement_ids = feature.requirement_ids.slice(0, 1);
+        continue;
+      }
+      const subTokens = alignTokens(`${sub.title} ${sub.tujuan}`);
+      let bestId = reqLookups[0].id;
+      let bestScore = -1;
+      for (const entry of reqLookups) {
+        let score = 0;
+        for (const token of subTokens) {
+          if (tokenMatchesSet(token, entry.lookup.exact, entry.lookup.prefixes)) score += 1;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestId = entry.id;
+        }
+      }
+      sub.requirement_ids = [bestId];
+    }
+  }
+
+  return requirements.slice(0, 30);
+}

@@ -125,17 +125,22 @@ export function computeSmoothProgress(
 }
 
 /**
- * Pick the active sub-stage index within the current wave so the caption and
- * carousel gently step through parallel work without looping awkwardly.
+ * Derive the displayed stage index (0..totalStages-1) monotonically from the
+ * smooth progress percentage so the carousel step ("1 of 10" .. "10 of 10")
+ * stays synchronized with the progress bar and can NEVER move backward when
+ * parallel backend workers finish out of order.
  */
-export function resolveDisplayedStageIndex(
-  stageIndices: readonly number[],
-  stageElapsedMs: number,
-  stepIntervalMs = 14_000,
+export function resolveMonotonicStageIndex(
+  previousStage: number,
+  effectivePct: number,
+  totalStages: number,
+  done: boolean,
 ): number {
-  if (!stageIndices.length) return 0;
-  const offset = Math.min(stageIndices.length - 1, Math.floor(Math.max(0, stageElapsedMs) / stepIntervalMs));
-  return stageIndices[offset];
+  if (totalStages <= 1) return 0;
+  if (done) return totalStages - 1;
+  const normalized = Math.max(0, Math.min(99.9, effectivePct));
+  const candidate = Math.min(totalStages - 1, Math.max(0, Math.floor((normalized / 100) * totalStages)));
+  return Math.max(Math.max(0, Math.min(totalStages - 1, previousStage)), candidate);
 }
 
 export function formatElapsedTime(elapsedMs: number): string {

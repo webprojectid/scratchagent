@@ -12,7 +12,7 @@ import { getCurrentUser } from "@/lib/current-user";
 import {
   computeSmoothProgress,
   formatElapsedTime,
-  resolveDisplayedStageIndex,
+  resolveMonotonicStageIndex,
   resolveProgressWindow,
   type GenerationProgressSnapshot,
 } from "@/lib/generate-progress";
@@ -53,12 +53,13 @@ export default function Generate() {
   const [progressSnapshot, setProgressSnapshot] = useState<GenerationProgressSnapshot | null>(null);
   const [done, setDone] = useState(false);
   const [displayPct, setDisplayPct] = useState(6);
+  const [stageIndex, setStageIndex] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
-  const [stageElapsedMs, setStageElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const startedAtRef = useRef<number | null>(null);
   const windowStartedAtRef = useRef<number | null>(null);
   const windowKeyRef = useRef<string>("");
+  const displayPctRef = useRef<number>(6);
   const stages = language === "en" ? englishStages : indonesianStages;
   const carouselItems: CarouselItem[] = stages.map((stage, index) => ({ id: String(index + 1), title: stage.title, description: stage.desc, tag: stage.tag }));
   const router = useRouter();
@@ -67,7 +68,7 @@ export default function Generate() {
     () => resolveProgressWindow(progressSnapshot, done),
     [progressSnapshot, done],
   );
-  const progressWindowKey = `${progressWindow.floor}:${progressWindow.ceiling}:${progressWindow.stageIndices.join(",")}`;
+  const progressWindowKey = `${progressWindow.floor}:${progressWindow.ceiling}`;
 
   useEffect(() => {
     if (error || done) return;
@@ -82,12 +83,14 @@ export default function Generate() {
       const start = startedAtRef.current ?? current;
       const winStart = windowStartedAtRef.current ?? current;
       const stageMs = current - winStart;
+      const nextPct = computeSmoothProgress(displayPctRef.current, progressWindow, stageMs);
+      displayPctRef.current = nextPct;
       setElapsedMs(current - start);
-      setStageElapsedMs(stageMs);
-      setDisplayPct((prev) => computeSmoothProgress(prev, progressWindow, stageMs));
+      setDisplayPct(nextPct);
+      setStageIndex((prevStage) => resolveMonotonicStageIndex(prevStage, nextPct, stages.length, false));
     }, 180);
     return () => window.clearInterval(timer);
-  }, [done, error, progressWindow, progressWindowKey]);
+  }, [done, error, progressWindow, progressWindowKey, stages.length]);
 
   useEffect(() => {
     const brief = sessionStorage.getItem("rv_brief");
@@ -228,9 +231,7 @@ export default function Generate() {
   }, [language, router]);
 
   const effectivePct = done ? 100 : displayPct;
-  const currentStage = done
-    ? stages.length - 1
-    : Math.min(stages.length - 1, resolveDisplayedStageIndex(progressWindow.stageIndices, stageElapsedMs));
+  const currentStage = done ? stages.length - 1 : stageIndex;
   const pct = done ? 100 : Math.min(99, Math.max(6, Math.round(effectivePct)));
   const barScale = Math.min(1, Math.max(0.06, effectivePct / 100));
 

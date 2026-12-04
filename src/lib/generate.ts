@@ -29,7 +29,7 @@ import { removeUnrequestedCriteria, scopeGuidance, validateScopeClaims } from ".
 import { validateArchitectureDraft, validateDatabaseSchemaDraft } from "./architecture-quality";
 import { QA_COPY } from "./qa-labels";
 import type { PlanIdea } from "./types";
-import { normalizePhaseOwnership, alignProductEvidence, canonicalizeProductFacts, productEvidenceSource, schemaEntityIssues, canonicalSchemaIssues, orderRequirementPhases, subfeatureRequirementIssues, productSpecSchema, productSpecInstructions, validateProductSpec, phaseRequirementIssues, validateContractText, technicalGroundingRules, type ProductSpec } from "./product-spec";
+import { alignFastPlanRequirements, normalizePhaseOwnership, alignProductEvidence, canonicalizeProductFacts, productEvidenceSource, schemaEntityIssues, canonicalSchemaIssues, orderRequirementPhases, subfeatureRequirementIssues, productSpecSchema, productSpecInstructions, validateProductSpec, phaseRequirementIssues, validateContractText, technicalGroundingRules, type ProductSpec } from "./product-spec";
 import { taskDetailSchema, validateTaskDetails, type TaskDetail } from "./task-spec";
 import { mergeGenerationPatch } from "./generation-patch";
 import { normalizeGenerationOutput, GenerationOutputRejected } from "./generation-output";
@@ -861,23 +861,8 @@ async function generateFastFreePlan(input: {
         verification: verif.length ? verif : ["success", "failure"],
       };
     });
-  const requirements = llmReqs.length >= 2 ? [...llmReqs] : [...specBase.requirements];
-  const known = new Set(requirements.map(requirement => requirement.id));
+  const baseRequirements = llmReqs.length >= 2 ? [...llmReqs] : [...specBase.requirements];
   for (const [index, feature] of candidates.entries()) {
-    if (!feature.requirement_ids.length) feature.requirement_ids = [requirements[index % requirements.length].id];
-    for (const id of feature.requirement_ids) {
-      if (known.has(id)) continue;
-      known.add(id);
-      requirements.push({
-        id: id.match(/^R\d{2,3}$/) ? id : `R${String(requirements.length + 1).padStart(2, "0")}`,
-        statement: (feature.description || feature.title).slice(0, 800),
-        sourceQuote: brief.slice(0, 800),
-        priority: "must",
-        dependsOn: [],
-        verification: ["success", "failure"],
-      });
-    }
-    feature.requirement_ids = feature.requirement_ids.map(id => known.has(id) ? id : feature.requirement_ids[0]);
     const isLast = index === candidates.length - 1;
     const minSub = limits.subFeatures[0] - (isLast ? 1 : 0);
     const maxSub = limits.subFeatures[1] - (isLast ? 1 : 0);
@@ -885,10 +870,8 @@ async function generateFastFreePlan(input: {
     if (feature.sub_features.length < minSub) {
       feature.sub_features.push(...fallbackSubfeatures(feature, minSub - feature.sub_features.length, feature.sub_features, language));
     }
-    for (const sub of feature.sub_features) {
-      if (!sub.requirement_ids.length) sub.requirement_ids = [feature.requirement_ids[0]];
-    }
   }
+  const requirements = alignFastPlanRequirements(baseRequirements, candidates, brief);
   const llmDecisions: ProductSpec["decisions"] = (specResult.decisions ?? [])
     .filter(d => d.topic.trim() && d.value.trim())
     .map((d, index) => ({

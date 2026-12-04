@@ -30,7 +30,7 @@ import { renderPrdMd } from "../src/lib/zip";
 import {
   computeSmoothProgress,
   formatElapsedTime,
-  resolveDisplayedStageIndex,
+  resolveMonotonicStageIndex,
   resolveProgressWindow,
 } from "../src/lib/generate-progress";
 import type { GenerateResult } from "../src/lib/generate";
@@ -971,9 +971,88 @@ test("generate progress window glides monotonically across Free and Pro waves wi
   const doneWindow = resolveProgressWindow({ activeStage: "database", completedSections: [], completedCount: 5, tier: "pro" }, true);
   assert.equal(computeSmoothProgress(88, doneWindow, 0), 100);
 
-  // Caption cycles across active parallel sub-stages and elapsed timer formats mm:ss
-  assert.equal(resolveDisplayedStageIndex([0, 1, 2, 3], 0), 0);
-  assert.equal(resolveDisplayedStageIndex([0, 1, 2, 3], 30_000), 2);
-  assert.equal(resolveDisplayedStageIndex([0, 1, 2, 3], 120_000), 3);
+  // Stage index stays strictly monotonic with effectivePct (never rolls back from 4 -> 3)
+  let stage = 0;
+  for (const samplePct of [6, 18, 34, 42, 35, 58, 72, 88, 96]) {
+    const next = resolveMonotonicStageIndex(stage, samplePct, 10, false);
+    assert.ok(next >= stage, `Stage rolled back from ${stage} to ${next}`);
+    stage = next;
+  }
+  assert.equal(resolveMonotonicStageIndex(3, 25, 10, false), 3, "Never moves backward from stage 4 (index 3) to stage 3 (index 2)");
+  assert.equal(resolveMonotonicStageIndex(stage, 96, 10, true), 9);
   assert.equal(formatElapsedTime(65_000), "1:05");
+});
+
+test("alignFastPlanRequirements prevents duplicate cloned requirements and assigns accurate owning phases", () => {
+  const discoveryReqs: productSpec.ProductSpec["requirements"] = [
+    { id: "R01", statement: "Owner can create, edit, archive, and categorize menu products with integer prices.", sourceQuote: "menu", priority: "must", dependsOn: [], verification: ["success"] },
+    { id: "R02", statement: "Cashier can create an order, add active products, change quantities, and view subtotal.", sourceQuote: "order", priority: "must", dependsOn: [], verification: ["success"] },
+    { id: "R03", statement: "Cashier can record a completed payment for an order and transition order to paid.", sourceQuote: "payment", priority: "must", dependsOn: [], verification: ["success"] },
+    { id: "R04", statement: "System generates a printable receipt with order reference, totals, and payment method.", sourceQuote: "receipt", priority: "must", dependsOn: [], verification: ["success"] },
+    { id: "R05", statement: "Owner can filter paid orders by date range and view gross sales reports.", sourceQuote: "report", priority: "must", dependsOn: [], verification: ["success"] },
+    { id: "R06", statement: "Track ingredient inventory stock and decrement recipe stock when an order is paid.", sourceQuote: "stock", priority: "could", dependsOn: [], verification: ["success"] },
+  ];
+  const parallelPhases = [
+    {
+      title: "Store Setup and Menu Catalog",
+      description: "Configure store settings and manage menu product catalog.",
+      tujuan: "Maintain active menu products.",
+      requirement_ids: ["R01", "R02", "R03", "R04"],
+      sub_features: [{ title: "Product CRUD", tujuan: "Create and edit products", requirement_ids: ["R01"] }],
+    },
+    {
+      title: "Order Taking and Cart",
+      description: "Cashiers add items to cart, change quantities, and inspect subtotal.",
+      tujuan: "Build active cashier orders.",
+      requirement_ids: ["R05", "R06"],
+      sub_features: [{ title: "Cart quantities", tujuan: "Update order line quantities", requirement_ids: ["R05"] }],
+    },
+    {
+      title: "Checkout, Payment, and Receipts",
+      description: "Settle orders via payment methods and generate printable receipts.",
+      tujuan: "Record payments and print receipts.",
+      requirement_ids: ["R08", "R09", "R10", "R11"],
+      sub_features: [
+        { title: "Payment settlement", tujuan: "Record payment and mark order paid", requirement_ids: ["R09"] },
+        { title: "Receipt printer", tujuan: "Generate printable receipt view", requirement_ids: ["R10"] },
+      ],
+    },
+    {
+      title: "Shift and Cash Drawer Control",
+      description: "Cashiers open shifts with starting float and close shifts against counted cash.",
+      tujuan: "Reconcile cashier drawers.",
+      requirement_ids: ["R12", "R13", "R14"],
+      sub_features: [{ title: "Shift open/close", tujuan: "Record starting float and closing count", requirement_ids: ["R12"] }],
+    },
+    {
+      title: "Inventory and Recipe Depletion",
+      description: "Track ingredient stock and deplete recipes when orders are paid.",
+      tujuan: "Maintain accurate ingredient stock.",
+      requirement_ids: ["R15", "R16", "R17"],
+      sub_features: [{ title: "Ingredient stock ledger", tujuan: "Decrement ingredient inventory", requirement_ids: ["R15"] }],
+    },
+    {
+      title: "Owner Reporting and Staff Administration",
+      description: "Filter paid sales reports and manage staff accounts.",
+      tujuan: "Give owners daily sales reports.",
+      requirement_ids: ["R18", "R19"],
+      sub_features: [{ title: "Sales summary report", tujuan: "Filter paid orders by date", requirement_ids: ["R18"] }],
+    },
+  ];
+
+  const aligned = productSpec.alignFastPlanRequirements(discoveryReqs, parallelPhases, "Coffee shop cashier POS");
+  // 6 discovery requirements + 1 unique uncovered shift requirement = 7 (zero duplicated R09..R19 clones!)
+  assert.equal(aligned.length, 7);
+  const uniqueStatements = new Set(aligned.map((r) => r.statement.toLowerCase()));
+  assert.equal(uniqueStatements.size, aligned.length, "All requirement statements must be unique");
+  // Accurate semantic owning phases
+  assert.deepEqual(parallelPhases[0].requirement_ids, ["R01"]);
+  assert.deepEqual(parallelPhases[1].requirement_ids, ["R02"]);
+  assert.deepEqual(parallelPhases[2].requirement_ids, ["R03", "R04"]);
+  assert.deepEqual(parallelPhases[3].requirement_ids, ["R07"]);
+  assert.deepEqual(parallelPhases[4].requirement_ids, ["R06"]);
+  assert.deepEqual(parallelPhases[5].requirement_ids, ["R05"]);
+  // Sub-features inherit valid owning-phase IDs
+  assert.deepEqual(parallelPhases[2].sub_features[0].requirement_ids, ["R03"]);
+  assert.deepEqual(parallelPhases[2].sub_features[1].requirement_ids, ["R04"]);
 });
