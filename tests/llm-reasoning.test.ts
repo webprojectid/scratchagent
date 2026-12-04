@@ -650,6 +650,7 @@ test("generate-all bounds concurrent task calls to 2 while preserving phase orde
   await background();
   assert.deepEqual(startedOrder, [0, 1, 2, 3, 4, 5]);
   assert.equal(peakInFlight, 2, "At most 2 task generation requests run simultaneously");
+  assert.equal(plan.status, "ready", "generate-all finalizes plan automatically once all phases receive tasks");
 });
 
 test("Pro packs sub-features into focused batches before architecture grounding and skips optional review when structure time budget is exceeded", async () => {

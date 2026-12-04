@@ -149,12 +149,11 @@ export function PlanClient({ plan: initialPlan, tier = "free" }: { plan: Plan; t
             for (const t of sf.tasks ?? []) map[t.ref] = t.status;
           }
         }
-        // Selama generating: kalau masih ada fase tanpa task, kick generate-all
-        // lagi (maksimal sekali per 45 detik). Function Vercel bisa mati di
-        // tengah loop — tanpa kick ulang, fase tersisa tidak pernah terisi.
-        // Server idempoten: registry + skip fitur yang sudah berisi task.
-        const adaFaseKosong = (data.features ?? []).some((f: { subFeatures?: { tasks?: unknown[] }[] }) => !(f.subFeatures ?? []).some((sf) => (sf.tasks ?? []).length > 0));
-        if (data.status === "generating" && adaFaseKosong && Date.now() - genAllKickAt.current > 45_000) {
+        // Selama generating: kick generate-all ulang tiap 20 detik (baik saat
+        // masih ada fase kosong maupun saat semua fase sudah terisi tapi status
+        // belum sempat difinalisasi) agar tidak pernah perlu refresh manual.
+        // Server idempoten: lease + skip fitur yang sudah berisi task.
+        if (data.status === "generating" && Date.now() - genAllKickAt.current > 20_000) {
           genAllKickAt.current = Date.now();
           fetch(`/api/plans/${plan.id}/generate-all${await userQs()}`, {
             method: "POST",

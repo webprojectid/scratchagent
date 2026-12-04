@@ -238,6 +238,16 @@ const { nodes, edges } = useMemo(() => {
     }];
     const nextEdges: Edge[] = [];
 
+    const activeEmptyPhaseIndices = new Set<number>();
+    if (plan.status === "generating") {
+      displayPlan.features.forEach((feature, idx) => {
+        const hasTasks = feature.subFeatures.some((sub) => sub.tasks.length > 0);
+        if (!hasTasks && activeEmptyPhaseIndices.size < 2) {
+          activeEmptyPhaseIndices.add(idx);
+        }
+      });
+    }
+
     displayPlan.features.forEach((feature, featureIndex) => {
       const row = positions.rows[featureIndex];
       const tasks = feature.subFeatures.flatMap((subFeature) => subFeature.tasks);
@@ -252,11 +262,17 @@ const { nodes, edges } = useMemo(() => {
       const featureId = `feature-${featureIndex}`;
       const subFeatureId = `sub-features-${featureIndex}`;
       const taskId = `tasks-${featureIndex}`;
+      const generatingState: MapNodeData["generatingState"] =
+        plan.status !== "generating" || tasks.length > 0
+          ? "ready"
+          : activeEmptyPhaseIndices.has(featureIndex)
+            ? "active"
+            : "queued";
 
       nextNodes.push(
         { id: featureId, type: "mapNode", position: row.feature, ...dimensions(roadmapLayout.feature), data: { kind: "feature", label: feature.title, feature, phase, done, total: tasks.length } },
         { id: subFeatureId, type: "mapNode", position: row.subfeatures, ...dimensions(roadmapLayout.subfeatures), data: { kind: "sub-features", label: ui("Sub fitur"), feature, onOpen: () => setSelected(featureIndex), items: feature.subFeatures.map((subFeature) => ({ label: subFeature.title, status: isSubDone(subFeature) ? "done" : isSubActive(subFeature) ? "in_progress" : "pending" })), total: feature.subFeatures.length, done: subsDone } },
-        { id: taskId, type: "mapNode", position: row.tasks, ...dimensions(roadmapLayout.tasks), data: { kind: "tasks", label: ui("Tasks"), feature, onOpen: () => setTaskRef(tasks[0]?.ref ?? null), items: tasks.map((task) => ({ label: task.title, status: task.status, ref: task.ref })), onTaskSelect: setTaskRef, total: tasks.length, done, generating: plan.status === "generating" } },
+        { id: taskId, type: "mapNode", position: row.tasks, ...dimensions(roadmapLayout.tasks), data: { kind: "tasks", label: ui("Tasks"), feature, onOpen: () => setTaskRef(tasks[0]?.ref ?? null), items: tasks.map((task) => ({ label: task.title, status: task.status, ref: task.ref })), onTaskSelect: setTaskRef, total: tasks.length, done, generating: plan.status === "generating", generatingState } },
       );
       nextEdges.push(
         { id: `root-${featureId}`, source: "root", target: featureId, type: "flow" },

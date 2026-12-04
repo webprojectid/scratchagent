@@ -28,5 +28,21 @@
 .viewAll{align-self:flex-end;margin-top:auto;border:0;border-radius:3px;padding:3px 0 0;background:none;color:#aaa;font-size:9px;line-height:12px;cursor:pointer}
 .viewAll:hover{color:#74fa6a}
 .empty{padding:8px 0;color:#a3a3a3;font-size:10px;line-height:16px}
+.cardGenerating{border-color:rgba(116,250,106,.38);box-shadow:0 4px 16px #0003,0 0 0 1px rgba(116,250,106,.12)}
+.cardQueued{border-color:#353935}
+.liveBadge{display:inline-flex;align-items:center;gap:5px;color:#8ef885;font-family:var(--font-mono),monospace;font-size:9px;letter-spacing:.03em;text-transform:none}
+.queuedBadge{display:inline-flex;align-items:center;gap:5px;color:#8e968f;font-family:var(--font-mono),monospace;font-size:9px;letter-spacing:.03em;text-transform:none}
+.livePulseDot{width:5px;height:5px;flex:none;border-radius:50%;background:#74fa6a;box-shadow:0 0 8px rgba(116,250,106,.75);animation:livePulse 1.4s ease-in-out infinite}
+.skeletonRow{position:relative;display:flex;width:100%;height:24px;align-items:center;gap:6px;overflow:hidden;border-radius:5px;padding:0 7px;background:#1f2220}
+.skeletonRow::after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.07),transparent);animation:skeletonSweep 1.65s ease-in-out infinite}
+.skeletonRowActive::after{background:linear-gradient(90deg,transparent,rgba(116,250,106,.13),transparent)}
+.skeletonDot{width:4px;height:4px;flex:none;border-radius:50%;background:#4a524b}
+.skeletonBar{height:6px;border-radius:999px;background:#323733}
+.itemArriving{animation:taskRowEnter .34s cubic-bezier(.22,1,.36,1) both}
+.viewAllMuted{align-self:flex-end;margin-top:auto;padding:3px 0 0;color:#788079;font-family:var(--font-mono),monospace;font-size:9px;line-height:12px}
+@keyframes skeletonSweep{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}
+@keyframes livePulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.82)}}
+@keyframes taskRowEnter{0%{opacity:0;transform:translateY(5px);background:#253326}100%{opacity:1;transform:translateY(0);background:#202020}}
+@media(prefers-reduced-motion:reduce){.livePulseDot,.skeletonRow::after,.itemArriving{animation:none!important}}
 .handle{width:6px!important;height:6px!important;min-width:6px!important;min-height:6px!important;border:0!important;background:#939b93!important}
 .rootHandle{background:#939b93!important}

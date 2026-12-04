@@ -189,15 +189,57 @@ function TaskCard({ task, compact, onDelete, onOpen }: { task: BoardTask; compac
   );
 }
 
+function SkeletonTaskCard({ index }: { index: number }) {
+  return (
+    <div
+      aria-hidden="true"
+      className="relative overflow-hidden rounded-xl border border-white/[.07] bg-[#131618] p-3"
+    >
+      <motion.div
+        animate={{ x: ["-100%", "100%"] }}
+        transition={{ repeat: Infinity, duration: 1.65, ease: "easeInOut", delay: index * 0.22 }}
+        className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-[#74FA6A]/[0.08] to-transparent"
+      />
+      <div className="flex items-center justify-between gap-2">
+        <div className="h-3 w-12 rounded bg-white/[.07]" />
+        <div className="h-4 w-16 rounded-full bg-white/[.06]" />
+      </div>
+      <div className="mt-3 h-3.5 w-4/5 rounded bg-white/[.08]" />
+      <div className="mt-2 h-3 w-3/5 rounded bg-white/[.05]" />
+      <div className="mt-3 flex items-center justify-between border-t border-white/[.05] pt-2">
+        <div className="h-2.5 w-24 rounded bg-white/[.05]" />
+        <div className="h-3.5 w-8 rounded-full bg-white/[.05]" />
+      </div>
+    </div>
+  );
+}
+
 export function TaskBoard({ plan, liveTasks, compact = false, isPro = false, onRemoveTask }: { plan: Plan; liveTasks?: Record<string, Task["status"]>; compact?: boolean; isPro?: boolean; onRemoveTask?: (ref: string, label: string) => void }) {
-  useUiLanguage();
+  const language = useUiLanguage();
   const [selected, setSelected] = useState("all");
   const [taskRef, setTaskRef] = useState<string | null>(null);
   const allTasks: BoardTask[] = plan.features.flatMap((feature) => feature.subFeatures.flatMap((subFeature) => subFeature.tasks.map((task) => ({ ...task, status: liveTasks?.[task.ref] ?? task.status ?? "pending", feature: feature.title, featureSlug: feature.slug, subFeature: subFeature.title, subFeatureKey: `${feature.slug}::${subFeature.title}` }))));
-  const tasks = selected === "all" ? allTasks : selected.includes("::") ? allTasks.filter((task) => task.subFeatureKey === selected) : allTasks.filter((task) => task.featureSlug === selected);
+  const [visibleCount, setVisibleCount] = useState<number>(() => (plan.status === "generating" ? Math.min(allTasks.length, 0) : allTasks.length));
+
+  useEffect(() => {
+    if (allTasks.length <= visibleCount) return;
+    const delay = visibleCount === 0 ? 100 : 180;
+    const timer = window.setTimeout(() => {
+      setVisibleCount((prev) => Math.min(allTasks.length, prev + 1));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [allTasks.length, visibleCount]);
+
+  const effectiveTasks = plan.status === "generating" || visibleCount < allTasks.length
+    ? allTasks.slice(0, Math.min(visibleCount, allTasks.length))
+    : allTasks;
+  const tasks = selected === "all" ? effectiveTasks : selected.includes("::") ? effectiveTasks.filter((task) => task.subFeatureKey === selected) : effectiveTasks.filter((task) => task.featureSlug === selected);
   const done = tasks.filter((task) => task.status === "done").length;
   const progress = tasks.length ? Math.round((done / tasks.length) * 100) : 0;
-  const hasNoTasks = plan.features.every((f) => f.subFeatures.every((sf) => sf.tasks.length === 0));
+  const readyPhases = plan.features.filter((f) => f.subFeatures.some((sf) => sf.tasks.length > 0)).length;
+  const totalPhases = plan.features.length;
+  const isGeneratingTasks = plan.status === "generating" || visibleCount < allTasks.length;
+  const hasNoTasks = allTasks.length === 0 && plan.status !== "generating";
 
   if (hasNoTasks) {
     return (
@@ -274,6 +316,14 @@ export function TaskBoard({ plan, liveTasks, compact = false, isPro = false, onR
           </div>
           <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-300">{done}/{tasks.length}{ui("selesai")}</span>
         </div>
+        {isGeneratingTasks && (
+          <span className="inline-flex items-center gap-2 rounded-full border border-[#74FA6A]/25 bg-[#74FA6A]/[.07] px-3 py-1 font-mono text-[10.5px] text-[#9BFF8F]">
+            <span className="size-1.5 animate-pulse rounded-full bg-[#74FA6A]" />
+            {language === "en"
+              ? `Generating tasks (${readyPhases}/${totalPhases} phases ready)…`
+              : `Menyusun task (${readyPhases}/${totalPhases} fase siap)…`}
+          </span>
+        )}
       </div>
 
       <div className="mt-4 grid flex-1 grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
@@ -306,7 +356,14 @@ export function TaskBoard({ plan, liveTasks, compact = false, isPro = false, onR
                   <AnimatePresence mode="popLayout">
                     {columnTasks.map((task) => <TaskCard key={task.ref} task={task} onOpen={() => setTaskRef(task.ref)} onDelete={isPro && onRemoveTask ? () => onRemoveTask(task.ref, `task ${task.ref}`) : undefined} />)}
                   </AnimatePresence>
-                  {columnTasks.length === 0 && (
+                  {column.status === "pending" && isGeneratingTasks && (
+                    <div className="space-y-2 pt-0.5">
+                      {Array.from({ length: columnTasks.length === 0 ? 3 : 2 }, (_, skIdx) => (
+                        <SkeletonTaskCard key={`pending-sk-${skIdx}`} index={skIdx} />
+                      ))}
+                    </div>
+                  )}
+                  {columnTasks.length === 0 && !(column.status === "pending" && isGeneratingTasks) && (
                     <div className="grid place-items-center rounded-xl border border-dashed border-white/[.06] py-8">
                       <p className="text-[10px] text-slate-600">Kosong</p>
                     </div>

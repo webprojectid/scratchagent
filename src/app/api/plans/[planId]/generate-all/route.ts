@@ -80,6 +80,18 @@ async function generateAllTasks(planId: string, userId: string, authHeaders: Rec
         }),
       );
       if (rateLimited) break;
+      if (await ownsGeneration(planId, "tasks", lease)) {
+        const afterPlan = await getPlan(planId);
+        if (
+          afterPlan &&
+          afterPlan.status === "generating" &&
+          (afterPlan.features ?? []).length > 0 &&
+          (afterPlan.features ?? []).every((f) => featureHasTasks(f))
+        ) {
+          await finalizeGeneratedPlan(afterPlan, afterPlan.userId ?? userId, { stage: "tasks", token: lease });
+          break;
+        }
+      }
     }
   } finally {
     await releaseGeneration(planId, "tasks", lease);
