@@ -15,9 +15,11 @@ import {
 } from "@/lib/generate";
 import { IDEAS_PER_PLAN_LIMIT } from "@/lib/plan-limits";
 import { getPlan, savePlan } from "@/lib/storage";
-import { claimGeneration, releaseGeneration } from "@/lib/generation-lease";
+import * as generationLease from "@/lib/generation-lease";
+const { claimGeneration, releaseGeneration } = generationLease;
 import { withPlanMutation } from "@/lib/plan-mutation";
-import { RATE_LIMITS, clientKey, getClientIp, logSecurity, rateLimit, rateLimitedResponse } from "@/lib/security";
+import * as security from "@/lib/security";
+const { RATE_LIMITS, clientKey, getClientIp, logSecurity, rateLimit, rateLimitedResponse } = security;
 
 
 
@@ -79,13 +81,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
   if (error || !initialPlan) return error;
   let plan = initialPlan;
 
-  // Rem laju: ide memicu 2 panggilan LLM; cegah spam biaya.
+  // Rem laju + blokir IP: ide memicu 2 panggilan LLM; cegah spam biaya.
   const ip = await getClientIp(request);
+  if (typeof security.blockedIpResponse === "function") {
+    const blocked = await security.blockedIpResponse(request, ip);
+    if (blocked) return blocked;
+  }
   const rl = RATE_LIMITS.ideas;
   const retryIn = rateLimit(clientKey(user!.userId, ip), rl.limit, rl.windowMs);
   if (retryIn !== null) return rateLimitedResponse(clientKey(user!.userId, ip), retryIn, { ip, userId: user!.userId, route: "/api/plans/[id]/ideas" });
 
-  // Gate 3: validasi input.
+  // Gate 3: validasi input + keamanan konten ilegal/prompt-injection.
   let body: { idea?: unknown };
   try {
     body = await request.json();
@@ -95,8 +101,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
   const text = String(body.idea ?? "").trim();
   if (!text) return NextResponse.json({ error: apiText("Ide tidak boleh kosong.") }, { status: 400 });
   if (text.length > 2000) return NextResponse.json({ error: apiText("Ide terlalu panjang (maks 2000 karakter).") }, { status: 400 });
+  if (typeof security.assessContentSafety === "function") {
+    const safety = security.assessContentSafety([text]);
+    if (!safety.allowed) {
+      if (typeof security.recordIllegalContentViolation === "function") {
+        await security.recordIllegalContentViolation({ userId: user!.userId, email: user!.email, ip, route: "/api/plans/[id]/ideas", assessment: safety, request });
+      }
+      return NextResponse.json({ error: apiText(safety.message ?? "Ide ditolak karena melanggar kebijakan keamanan."), code: "CONTENT_POLICY_VIOLATION" }, { status: 422 });
+    }
+  }
 
-  const lease = await claimGeneration(planId, "ideas");
+  const lease = await claimGeneration(planId, "ideas", 10);
   if (!lease) return NextResponse.json({ error: "An idea is already being added. Wait for it to finish." }, { status: 409 });
   try {
     const access = await accessPlan(planId, user, { write: true });
@@ -112,6 +127,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
         { status: 409 },
       );
     }
+    if (typeof generationLease.reserveGenerationAttempt === "function") {
+      if (!await generationLease.reserveGenerationAttempt(user!.userId, "pro")) {
+        return NextResponse.json({ error: "Generation limit reached. Please try again later." }, { status: 429, headers: { "Retry-After": "600" } });
+      }
+    }
 
     // Fase baru menempati urutan terakhir plan (phase = jumlah fitur + 1).
     const featureIndex = plan.features.length;
@@ -126,24 +146,27 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
           tujuan: text,
           selesaiBila: ["Ide user terimplementasi"],
           subFeatures: [{ title: "Umum", tujuan: text, selesaiBila: [] }],
-          usage: { tokensIn: 0, tokensOut: 0 },
+          usage: { tokensIn: 0, tokensOut: 0, models: [] as string[] },
         }
       : await convertIdeaToFeature(plan.brief, text, phase, plan.generationSettings);
 
     // 2) AI menyusun task untuk fase baru ini (budget sama dengan fitur reguler;
     //    ide-ide lain ikut disertakan sebagai referensi tambahan).
-    const rawTasks = process.env.MOCK_LLM === "1"
-      ? Array.from({ length: 2 }, (_, i) => ({
-          id: `t${i + 1}`,
-          feature: ideaFeature.title,
-          sub_feature: ideaFeature.subFeatures[0]?.title ?? "Umum",
-          title: `Mock task ${i + 1} untuk ${ideaFeature.title}`,
-          layer: (i % 2 === 0 ? "backend" : "qa") as "backend" | "qa",
-          phase,
-          page: null,
-          deps: i > 0 ? [`t${i}`] : [],
-        }))
-      : (await generateTasksForFeature(
+    const taskGenResult = process.env.MOCK_LLM === "1"
+      ? {
+          tasks: Array.from({ length: 2 }, (_, i) => ({
+            id: `t${i + 1}`,
+            feature: ideaFeature.title,
+            sub_feature: ideaFeature.subFeatures[0]?.title ?? "Umum",
+            title: `Mock task ${i + 1} untuk ${ideaFeature.title}`,
+            layer: (i % 2 === 0 ? "backend" : "qa") as "backend" | "qa",
+            phase,
+            page: null,
+            deps: i > 0 ? [`t${i}`] : [],
+          })),
+          usage: { tokensIn: 0, tokensOut: 0, models: [] as string[] },
+        }
+      : await generateTasksForFeature(
           plan.brief,
           ideaFeature.title,
           ideaFeature.subFeatures.map((s) => s.title),
@@ -152,7 +175,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
           plan.features.length + 1,
           plan.ideas,
           plan.generationSettings,
-        )).tasks;
+        );
+    const rawTasks = taskGenResult.tasks;
+    try {
+      const tokensIn = (ideaFeature.usage?.tokensIn ?? 0) + (taskGenResult.usage?.tokensIn ?? 0);
+      const tokensOut = (ideaFeature.usage?.tokensOut ?? 0) + (taskGenResult.usage?.tokensOut ?? 0);
+      const models = [...new Set([...(ideaFeature.usage?.models ?? []), ...(taskGenResult.usage?.models ?? [])])];
+      if (tokensIn > 0 || tokensOut > 0) {
+        const { recordUsage } = await import("@/lib/quota");
+        await recordUsage(user!.userId, "pro", planId, { tokensIn, tokensOut, models }, "ideas");
+      }
+    } catch { /* optional usage accounting in synthetic VM fixtures */ }
 
     // 3) Distribusi task ke sub-fitur (satu task satu sub-fitur, dedupe)
     //    + bangun ref + bersihkan deps — pola sama dengan generate-tasks.

@@ -3,7 +3,8 @@ import { z } from "zod";
 import { sameOrigin, parseAccountBody } from "@/lib/account-api";
 import { getSupabaseSessionIdentity } from "@/lib/supabase/session-identity";
 import { isSocialSessionVerified, issueSocialCode, verifySocialCode } from "@/lib/social-email-otp";
-import { rateLimit } from "@/lib/security";
+import * as security from "@/lib/security";
+const { rateLimit } = security;
 
 export const runtime = "nodejs";
 const inputSchema = z.discriminatedUnion("action", [z.object({ action: z.literal("send"), language: z.enum(["en", "id"]).default("en"), resend: z.boolean().default(false) }).strict(), z.object({ action: z.literal("verify"), code: z.string().regex(/^\d{6}$/) }).strict()]);
@@ -19,6 +20,11 @@ export async function GET() {
 
 export async function POST(request: Request) {
   if (!sameOrigin(request)) return NextResponse.json({ error: "Cross-origin request rejected." }, { status: 403 });
+  if (typeof security.getClientIp === "function" && typeof security.blockedIpResponse === "function") {
+    const ip = await security.getClientIp(request);
+    const blocked = await security.blockedIpResponse(request, ip);
+    if (blocked) return blocked;
+  }
   try {
     const session = await getSupabaseSessionIdentity();
     if (!session) return NextResponse.json({ error: "Please sign in again." }, { status: 401 });

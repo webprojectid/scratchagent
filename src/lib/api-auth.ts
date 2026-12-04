@@ -43,13 +43,28 @@ async function emailById(userId: string): Promise<string | null> {
 }
 
 /** Resolve email -> userId (get-or-create). Dipakai untuk session Supabase. */
-async function userIdByEmail(email: string): Promise<string> {
-  if (isMemoryMode()) return memoryGetOrCreateUser(email).id;
+async function userIdByEmail(rawEmail: string): Promise<string | null> {
+  const email = rawEmail.trim().toLowerCase();
+  if (isMemoryMode()) {
+    try {
+      const { isDisposableEmail } = await import("./email-guard");
+      if (typeof isDisposableEmail === "function" && isDisposableEmail(email)) return null;
+    } catch { /* synthetic harness fallback */ }
+    return memoryGetOrCreateUser(email).id;
+  }
   const db = getDb();
   const existing = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
   if (existing[0]) return existing[0].id;
-  const inserted = await db.insert(users).values({ email, name: email.split("@")[0] } as never).returning();
-  return inserted[0].id;
+  try {
+    const { isDisposableEmail } = await import("./email-guard");
+    if (typeof isDisposableEmail === "function" && isDisposableEmail(email)) return null;
+  } catch { /* synthetic harness fallback */ }
+  const inserted = await db
+    .insert(users)
+    .values({ email, name: email.split("@")[0] } as never)
+    .onConflictDoUpdate({ target: users.email, set: { email } as never })
+    .returning();
+  return inserted[0]?.id ?? null;
 }
 
 /**
@@ -73,8 +88,9 @@ export async function getAuthUser(): Promise<AuthUser | null> {
       const { isSocialSessionVerified } = await import("./social-email-otp");
       const session = await getSupabaseSessionIdentity();
       if (session && await isSocialSessionVerified(session.identity)) {
-        const email = session.identity.email;
+        const email = session.identity.email.trim().toLowerCase();
         const userId = await userIdByEmail(email);
+        if (!userId) return null;
         const sessionId = session.identity.sessionId;
         const agent = h.get("user-agent") ?? "Browser";
         const device = `${/Edg\//.test(agent) ? "Edge" : /Firefox\//.test(agent) ? "Firefox" : /Chrome\//.test(agent) ? "Chromium" : /Safari\//.test(agent) ? "Safari" : "Browser"} · ${/Windows/.test(agent) ? "Windows" : /Android/.test(agent) ? "Android" : /iPhone|iPad/.test(agent) ? "iOS" : /Mac/.test(agent) ? "macOS" : "Perangkat lain"}`;

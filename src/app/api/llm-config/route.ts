@@ -6,6 +6,7 @@ import { z } from "zod";
 import { getRequestUser, requireAdmin } from "@/lib/api-auth";
 import { resolveProviderKeys } from "@/lib/llm-provider-input";
 import { getLlmConfig, normalizeProviders, saveLlmConfig } from "@/lib/llm-config";
+import { RATE_LIMITS, clientKey, getClientIp, rateLimit, rateLimitedResponse } from "@/lib/security";
 
 function maskKey(k: string): string {
   if (!k) return "";
@@ -19,6 +20,9 @@ export async function GET(request: Request) {
   const user = await getRequestUser(legacyUserId);
   const gate = await requireAdmin(user);
   if (gate) return gate;
+  const ip = await getClientIp(request);
+  const retryIn = rateLimit(clientKey(user!.userId, ip), RATE_LIMITS.admin.limit, RATE_LIMITS.admin.windowMs);
+  if (retryIn !== null) return rateLimitedResponse(clientKey(user!.userId, ip), retryIn, { ip, userId: user!.userId, route: "/api/llm-config" });
 
   const cfg = await getLlmConfig();
   const baseUrl = cfg?.baseUrl || process.env.LLM_BASE_URL || "";
@@ -62,6 +66,9 @@ export async function POST(request: Request) {
   const user = await getRequestUser(legacyUserId);
   const gate = await requireAdmin(user);
   if (gate) return gate;
+  const ip = await getClientIp(request);
+  const retryIn = rateLimit(clientKey(user!.userId, ip), RATE_LIMITS.admin.limit, RATE_LIMITS.admin.windowMs);
+  if (retryIn !== null) return rateLimitedResponse(clientKey(user!.userId, ip), retryIn, { ip, userId: user!.userId, route: "/api/llm-config" });
 
   const raw = await request.json().catch(() => null);
   const parsed = bodySchema.safeParse(raw);

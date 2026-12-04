@@ -73,6 +73,7 @@
     "typescript": "^5"
   },
   "overrides": {
+    "dompurify": "^3.5.1",
     "@esbuild-kit/core-utils": {
       "esbuild": "^0.28.2"
     }

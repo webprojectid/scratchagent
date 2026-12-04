@@ -1,4 +1,5 @@
 import { headers } from "next/headers";
+import { isIP } from "node:net";
 import { getDb } from "@/db";
 import { blockedIps, securityEvents } from "@/db/schema";
 import type { NextResponse } from "next/server";
@@ -36,11 +37,11 @@ function cleanup(now: number): void {
 
 export function isAdminIp(ip: string | null | undefined): boolean {
   if (!ip) return false;
+  // Never trust HTTP-header-derived IP allowlists in production because headers
+  // can be spoofed behind misconfigured proxies. Production admin exemptions rely
+  // strictly on authenticated browser sessions matching ADMIN_EMAILS.
+  if (process.env.NODE_ENV === "production") return false;
   const stripped = ip.trim().replace(/^::ffff:/i, "");
-  // JANGAN perlakukan semua IP privat/loopback sebagai admin: header
-  // x-forwarded-for bisa dipalsukan client (mis. "127.0.0.1" atau "10.x"),
-  // sehingga penyerang bisa melewati rate limit & blokir IP. Hanya IP yang
-  // terdaftar eksplisit di env ADMIN_IPS yang dipercaya.
   const fromEnv = (process.env.ADMIN_IPS ?? "")
     .split(",")
     .map((s) => s.trim().replace(/^::ffff:/i, ""))
@@ -107,19 +108,73 @@ export function normalizeIp(ip: string | null | undefined): { ip: string; label:
   return { ip: raw, label: isLocal ? "localhost / mesin sendiri" : null, isLocal };
 }
 
-/** Ambil IP client dari header yang di-set proxy (Vercel/Cloudflare). */
+/**
+ * Validates and canonicalizes a single raw IP candidate. Rejects arbitrary
+ * strings so spoofed headers cannot pollute logs or trigger arbitrary URLs.
+ */
+export function extractValidIp(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let candidate = raw.trim();
+  if (!candidate || candidate.length > 100) return null;
+
+  const bracketed = candidate.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (bracketed) candidate = bracketed[1];
+  else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(candidate)) {
+    candidate = candidate.split(":")[0];
+  }
+
+  candidate = candidate.replace(/%[0-9a-zA-Z_.-]+$/, "");
+  const mappedV4 = candidate.replace(/^::ffff:/i, "");
+  if (mappedV4 !== candidate && isIP(mappedV4) === 4) return mappedV4;
+
+  return isIP(candidate) !== 0 ? candidate.toLowerCase() : null;
+}
+
+function selectForwardedIp(headerValue: string | null | undefined): string | null {
+  if (!headerValue) return null;
+  const valid = headerValue
+    .split(",")
+    .map((part) => extractValidIp(part))
+    .filter((ip): ip is string => ip !== null);
+  if (!valid.length) return null;
+  // Reverse proxies append the connecting client IP to the right of X-Forwarded-For,
+  // whereas attackers prepend fake IPs on the left. Prefer the rightmost public IP.
+  for (let i = valid.length - 1; i >= 0; i--) {
+    if (!isPrivateIp(valid[i])) return valid[i];
+  }
+  return valid[valid.length - 1];
+}
+
+function resolveIpFromHeaders(getHeader: (name: string) => string | null): string {
+  // 1. Vercel's edge-overwritten header cannot be spoofed by external clients.
+  const vercelIp = selectForwardedIp(getHeader("x-vercel-forwarded-for"));
+  if (vercelIp) return vercelIp;
+
+  // 2. Cloudflare header only when explicitly behind Cloudflare.
+  if (process.env.TRUST_CLOUDFLARE_IP === "1") {
+    const cfIp = extractValidIp(getHeader("cf-connecting-ip"));
+    if (cfIp) return cfIp;
+  }
+
+  // 3. Single-hop X-Real-IP if valid and public.
+  const realIp = extractValidIp(getHeader("x-real-ip"));
+  if (realIp && !isPrivateIp(realIp)) return realIp;
+
+  // 4. Rightmost public IP from X-Forwarded-For (defeats leftmost header spoofing).
+  const forwarded = selectForwardedIp(getHeader("x-forwarded-for"));
+  if (forwarded) return forwarded;
+
+  return realIp ?? "unknown";
+}
+
+/** Ambil IP client yang sudah divalidasi dari header proxy tepercaya. */
 export async function getClientIp(request?: Request): Promise<string> {
   try {
     if (request) {
-      const xf = request.headers.get("x-forwarded-for");
-      if (xf) return xf.split(",")[0].trim();
-      const real = request.headers.get("x-real-ip");
-      if (real) return real.trim();
+      return resolveIpFromHeaders((name) => request.headers.get(name));
     }
     const h = await headers();
-    const xf = h.get("x-forwarded-for");
-    if (xf) return xf.split(",")[0].trim();
-    return h.get("x-real-ip") ?? "unknown";
+    return resolveIpFromHeaders((name) => h.get(name));
   } catch {
     return "unknown";
   }
@@ -225,15 +280,16 @@ export function cachedIpGeo(ip: string): IpGeo {
 
 export async function lookupIpGeo(ip: string | null | undefined): Promise<IpGeo> {
   const empty: IpGeo = { country: null, countryCode: null, city: null, isp: null, local: false };
-  if (!ip) return empty;
-  if (isPrivateIp(ip)) return { ...empty, local: true };
-  const cached = geoCache.get(ip);
+  const validIp = extractValidIp(ip);
+  if (!validIp) return empty;
+  if (isPrivateIp(validIp)) return { ...empty, local: true };
+  const cached = geoCache.get(validIp);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
-  const pending = geoPending.get(ip);
+  const pending = geoPending.get(validIp);
   if (pending) return pending;
-  const lookup = fetchIpGeo(ip);
-  geoPending.set(ip, lookup);
-  try { return await lookup; } finally { geoPending.delete(ip); }
+  const lookup = fetchIpGeo(validIp);
+  geoPending.set(validIp, lookup);
+  try { return await lookup; } finally { geoPending.delete(validIp); }
 }
 
 async function fetchIpGeo(ip: string): Promise<IpGeo> {
@@ -387,6 +443,9 @@ export async function rateLimitedResponse(
  * Profil rate-limit per endpoint (per key: user login atau IP).
  * Angka dipilih longgar untuk penggunaan normal, ketat untuk brute-force.
  */
+export { assessContentSafety, recordIllegalContentViolation, type SafetyAssessment, type SafetyCategory } from "./content-safety";
+export { canonicalizeEmail, isDisposableEmail } from "./email-guard";
+
 export const RATE_LIMITS = {
   /** Generate plan: mahal (LLM) — kuota harian sudah ada, ini rem kedua. */
   generate: { limit: 10, windowMs: 10 * 60 * 1000 },

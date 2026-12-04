@@ -7,10 +7,23 @@ import { rateLimit } from "./security";
 import { z } from "zod";
 
 export function sameOrigin(request: Request) {
-  if (request.headers.get("sec-fetch-site") === "cross-site") return false;
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+  let targetOrigin: string;
+  try { targetOrigin = new URL(request.url).origin; } catch { return false; }
   const origin = request.headers.get("origin");
-  if (!origin) return true;
-  try { return new URL(origin).origin === new URL(request.url).origin; } catch { return false; }
+  if (origin) {
+    try { return new URL(origin).origin === targetOrigin; } catch { return false; }
+  }
+  const referer = request.headers.get("referer");
+  if (referer) {
+    try { return new URL(referer).origin === targetOrigin; } catch { return false; }
+  }
+  const method = (request.method || "GET").toUpperCase();
+  if (process.env.NODE_ENV === "production" && method !== "GET" && method !== "HEAD" && request.headers.get("cookie") && !fetchSite) {
+    return false;
+  }
+  return true;
 }
 export async function accountRequest(request: Request, write = false): Promise<{ user: AuthUser; error?: never } | { user?: never; error: NextResponse }> {
   if (write && !sameOrigin(request)) return { error: forbidden("Permintaan tidak diizinkan.") };

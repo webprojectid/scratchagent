@@ -12,6 +12,7 @@ import { createClient } from "@/lib/supabase/client";
 import { refreshCurrentUser, supabaseConfigured } from "@/lib/current-user";
 import { Turnstile, type TurnstileInstance } from "@marsidev/react-turnstile";
 import { BrandMark } from "@/components/brand-mark";
+import { isDisposableEmail } from "@/lib/email-guard";
 
 function Input({ className, type, ...props }: React.ComponentProps<"input">) {
   return (
@@ -194,11 +195,19 @@ export function SignInCard2() {
 
         // Mode daftar: buat user di Supabase, nama disimpan di user_metadata.
         const cleanName = name.trim();
-        if (!cleanName || !email.includes("@") || password.length < 6) {
+        if (!cleanName || !email.includes("@") || password.length < 8 || password.length > 128) {
           setError(
             en
-              ? "Fill in your name, a valid email, and a password of at least 6 characters."
-              : "Isi nama, email yang valid, dan password minimal 6 karakter.",
+              ? "Enter your name, a valid email, and a password between 8 and 128 characters."
+              : "Isi nama, email yang valid, dan password 8 sampai 128 karakter.",
+          );
+          return;
+        }
+        if (isDisposableEmail(email)) {
+          setError(
+            en
+              ? "Temporary email addresses are not supported. Use your primary email address."
+              : "Email sementara tidak didukung. Gunakan alamat email utama Anda.",
           );
           return;
         }
@@ -252,11 +261,19 @@ export function SignInCard2() {
         return;
       }
       const cleanName = name.trim();
-      if (!cleanName || !email.includes("@") || password.length < 6) {
+      if (!cleanName || !email.includes("@") || password.length < 8 || password.length > 128) {
         setError(
           en
-            ? "Fill in your name, a valid email, and a password of at least 6 characters."
-            : "Isi nama, email yang valid, dan password minimal 6 karakter.",
+            ? "Enter your name, a valid email, and a password between 8 and 128 characters."
+            : "Isi nama, email yang valid, dan password 8 sampai 128 karakter.",
+        );
+        return;
+      }
+      if (isDisposableEmail(email)) {
+        setError(
+          en
+            ? "Temporary email addresses are not supported. Use your primary email address."
+            : "Email sementara tidak didukung. Gunakan alamat email utama Anda.",
         );
         return;
       }

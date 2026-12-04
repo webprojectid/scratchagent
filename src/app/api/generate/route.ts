@@ -11,27 +11,31 @@ import { readRequestJson, RequestJsonError } from "@/lib/request-json";
 import { savePlan, deletePlan } from "@/lib/storage";
 import { refundQuota, consumeQuota, getQuota } from "@/lib/quota";
 import { getAccountState, isAdminEmail } from "@/lib/billing";
-import { RATE_LIMITS, blockedIpResponse, clientKey, getClientIp, logSecurity, rateLimit, rateLimitedResponse } from "@/lib/security";
+import * as security from "@/lib/security";
+const { RATE_LIMITS, blockedIpResponse, clientKey, getClientIp, logSecurity, rateLimit, rateLimitedResponse } = security;
 import { randomUUID } from "crypto";
+
+const safeStackField = z.string().trim().max(120).refine((v) => !/[\r\n\u0000]/.test(v), "Invalid stack value");
 
 const input = z.object({
   brief: z.string().trim().min(3).max(5000),
   techPrefs: z.object({
     mode: z.enum(["auto", "custom"]),
-    frontend: z.string().optional(),
-    backend: z.string().optional(),
-    database: z.string().optional(),
-    deployment: z.string().optional(),
+    frontend: safeStackField.optional(),
+    backend: safeStackField.optional(),
+    database: safeStackField.optional(),
+    deployment: safeStackField.optional(),
   }),
   handoff: handoffSettingsSchema.partial().optional(),
-  userId: z.string().default("shared"),
+  userId: z.string().max(320).default("shared"),
   answers: z
     .array(
       z.object({
-        question: z.string(),
-        answer: z.string(),
+        question: z.string().trim().max(300),
+        answer: z.string().trim().max(1000),
       }),
     )
+    .max(12)
     .optional()
     .default([]),
 });
@@ -61,6 +65,26 @@ export async function POST(request: Request) {
     if (!legacy) rawBody = await readRequestJson(request);
     const data = input.parse(rawBody);
     if (user.tokenPolicy && (user.tokenPolicy.access === "read" || user.tokenPolicy.projectIds.length)) return NextResponse.json({ error: apiText("Token ini tidak dapat membuat proyek baru.") }, { status: 403 });
+    if (user.email && typeof security.isDisposableEmail === "function" && security.isDisposableEmail(user.email)) {
+      await logSecurity("access_denied", { route: "/api/generate", reason: "disposable_email" }, { ip, userId: user.userId, request });
+      return NextResponse.json({ error: apiText("Email sementara (temp-mail) tidak diizinkan. Gunakan email utama yang valid."), code: "DISPOSABLE_EMAIL" }, { status: 403 });
+    }
+    if (typeof security.assessContentSafety === "function") {
+      const safety = security.assessContentSafety([
+        data.brief,
+        ...data.answers.flatMap((item) => [item.question, item.answer]),
+        data.techPrefs.frontend,
+        data.techPrefs.backend,
+        data.techPrefs.database,
+        data.techPrefs.deployment,
+      ]);
+      if (!safety.allowed) {
+        if (typeof security.recordIllegalContentViolation === "function") {
+          await security.recordIllegalContentViolation({ userId: user.userId, email: user.email, ip, route: "/api/generate", assessment: safety, request });
+        }
+        return NextResponse.json({ error: apiText(safety.message ?? "Permintaan ditolak karena melanggar kebijakan keamanan."), code: "CONTENT_POLICY_VIOLATION" }, { status: 422 });
+      }
+    }
     const ownerId = planOwnerKey(user);
     const handoff = resolveHandoff((await getAccountSettings(user.userId)).handoff, data.handoff);
     const techPrefs = effectiveTechPrefs(data.techPrefs, handoff);
@@ -85,7 +109,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: apiText("Konfigurasi LLM belum lengkap. Konfigurasikan provider melalui Developer Setting") }, { status: 503 });
     }
 
-    const receipt = await consumeQuota(ownerId, tier, { skipLimit: await isAdminEmail(user.email) });
+    const receipt = await consumeQuota(ownerId, tier, { skipLimit: await isAdminEmail(user.email), email: user.email, ip });
     if (!receipt) {
       await logSecurity("quota_exhausted", { route: "/api/generate", tier }, { ip, userId: user.userId, request });
       return NextResponse.json({ error: apiText("Kuota generate harian habis. Coba besok.") }, { status: 429 });

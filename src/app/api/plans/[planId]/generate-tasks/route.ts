@@ -67,7 +67,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
 
     stage = `feature-${featureIndex}`;
     leasedPlan = planId;
-    lease = await claimGeneration(planId, stage);
+    // Cap per-phase task generation attempts to block delete-and-regenerate token farming.
+    lease = await claimGeneration(planId, stage, 5);
     if (!lease) return NextResponse.json({ ok: true, alreadyRunning: true });
     if (!await reserveGenerationAttempt(user!.userId, plan.tier ?? "free")) return NextResponse.json({ error: "Generation limit reached. Please try again later." }, { status: 429, headers: { "Retry-After": "600" } });
     let tasks: { detail?: TaskDetail; id: string; feature: string; sub_feature: string; title: string; layer: "frontend" | "backend" | "qa"; phase: number; page: string | null; deps: string[] }[] = [];

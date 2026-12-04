@@ -27,7 +27,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
     const response = await withGenerationLease(plan.id, "structure", lease, async () => {
       const saved = await getGenerationWork(plan.id);
       if (!saved?.failure?.paused) return NextResponse.json({ error: "Generation is not paused." }, { status: 409 });
-      receipt = await consumeQuota(plan.userId!, account.tier, { skipLimit: await isAdminEmail(user.email) });
+      receipt = await consumeQuota(plan.userId!, account.tier, { skipLimit: await isAdminEmail(user.email), email: user.email });
       if (!receipt) return NextResponse.json({ error: "Your plan allowance is currently used. Try again when it resets." }, { status: 429 });
       await saveGenerationWork(plan.id, { checkpoint: saved.checkpoint, receipt });
       committed = true;

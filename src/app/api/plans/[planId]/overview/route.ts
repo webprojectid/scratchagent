@@ -5,7 +5,8 @@ import { NextResponse } from "next/server";
 import { accessPlan, getRequestUser } from "@/lib/api-auth";
 import { buildPlanOverview } from "@/lib/plan-overview";
 import { updatePlanNotes } from "@/lib/plan-notes";
-import { rateLimit } from "@/lib/security";
+import * as security from "@/lib/security";
+const { rateLimit } = security;
 
 export async function GET(request: Request, { params }: { params: Promise<{ planId: string }> }) {
   const { planId } = await params;
@@ -38,6 +39,16 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ pl
     notes = JSON.parse(text)?.notes;
   } catch { return NextResponse.json({ error: apiText("Catatan tidak valid.") }, { status: 400 }); }
   if (typeof notes !== "string" || notes.length > 3000 || notes.includes("\u0000")) return NextResponse.json({ error: apiText("Catatan maksimal 3.000 karakter.") }, { status: 400 });
+  if (typeof security.assessContentSafety === "function") {
+    const safety = security.assessContentSafety([notes]);
+    if (!safety.allowed) {
+      const ip = typeof security.getClientIp === "function" ? await security.getClientIp(request) : "unknown";
+      if (typeof security.recordIllegalContentViolation === "function") {
+        await security.recordIllegalContentViolation({ userId: user?.userId, email: user?.email, ip, route: "/api/plans/[id]/overview", assessment: safety, request });
+      }
+      return NextResponse.json({ error: apiText(safety.message ?? "Catatan melanggar kebijakan keamanan."), code: "CONTENT_POLICY_VIOLATION" }, { status: 422 });
+    }
+  }
   try {
     const updatedAt = new Date().toISOString();
     if (!await updatePlanNotes(planId, notes, updatedAt)) return NextResponse.json({ error: apiText("Proyek tidak ditemukan.") }, { status: 404 });

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { MermaidFlow, mermaidToFlow } from "./mermaid-flow";
+import { sanitizeMermaidSvg } from "@/lib/mermaid-sanitize";
 
 export function Mermaid({ code }: { code: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -16,7 +17,9 @@ export function Mermaid({ code }: { code: string }) {
         mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" });
         const id = `mmd-${Math.random().toString(36).slice(2, 9)}`;
         const { svg } = await mermaid.render(id, code.trim());
-        if (active) setSvg(svg);
+        const safeSvg = sanitizeMermaidSvg(svg);
+        if (!safeSvg) throw new Error("Unsafe or empty Mermaid SVG");
+        if (active) setSvg(safeSvg);
       } catch {
         if (active) setError(true);
       }

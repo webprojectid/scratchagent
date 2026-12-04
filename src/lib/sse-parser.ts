@@ -249,7 +249,8 @@ export async function fetchAndParseLLM(
   init: RequestInit,
   parseOptions: ParseOptions = {}
 ): Promise<ParsedLLMResponse> {
-  const response = await fetch(url, init);
+  const { publicProviderFetch } = await import("./provider-network");
+  const response = await publicProviderFetch(url, init);
   
   if (!response.ok) {
     const text = await response.text();

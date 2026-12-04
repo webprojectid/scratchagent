@@ -1,3 +1,4 @@
+import { writeOriginGate } from "@/lib/write-origin";
 import { validateProviderUrl, publicProviderFetch } from "@/lib/provider-network";
 import { apiText } from "@/lib/ui-messages";
 import { NextResponse } from "next/server";
@@ -5,6 +6,7 @@ import { z } from "zod";
 import { getRequestUser, requireAdmin } from "@/lib/api-auth";
 import { getLlmConfig } from "@/lib/llm-config";
 import { extractGenerationJson } from "@/lib/generation-json";
+import { RATE_LIMITS, clientKey, getClientIp, rateLimit, rateLimitedResponse } from "@/lib/security";
 
 const bodySchema = z.object({
   baseUrl: z.string().trim().min(1),
@@ -19,10 +21,15 @@ const bodySchema = z.object({
  * API key kosong = pakai key tersimpan untuk base URL yang sama di Settings.
  */
 export async function POST(request: Request) {
+  const originGate = writeOriginGate(request);
+  if (originGate) return originGate;
   const legacyUserId = new URL(request.url).searchParams.get("userId");
   const user = await getRequestUser(legacyUserId);
   const gate = await requireAdmin(user);
   if (gate) return gate;
+  const ip = await getClientIp(request);
+  const retryIn = rateLimit(clientKey(user!.userId, ip), RATE_LIMITS.admin.limit, RATE_LIMITS.admin.windowMs);
+  if (retryIn !== null) return rateLimitedResponse(clientKey(user!.userId, ip), retryIn, { ip, userId: user!.userId, route: "/api/llm-config/test" });
 
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {

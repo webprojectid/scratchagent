@@ -91,15 +91,26 @@ export function renderFeatureMd(feature: Plan["features"][0], language: "id" | "
 
 export function createZip(plan: Plan): Uint8Array {
   const encoder = new TextEncoder();
+  const safePlan: Plan = {
+    ...plan,
+    features: plan.features.map((f, idx) => ({
+      ...f,
+      slug:
+        String(f.slug || `feature-${idx + 1}`)
+          .replace(/[^a-zA-Z0-9_-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 80) || `feature-${idx + 1}`,
+    })),
+  };
   const files: { name: string; data: Uint8Array }[] = [
-    { name: "PRD.md", data: encoder.encode(renderPrdMd(plan)) },
-    { name: "struktur.json", data: encoder.encode(JSON.stringify(plan, null, 2)) },
-    { name: "AGENT-HANDOFF.md", data: encoder.encode(renderAgentHandoff(plan)) },
-    { name: "generation-settings.json", data: encoder.encode(JSON.stringify(plan.generationSettings ?? legacyHandoff, null, 2)) },
-    { name: "README.md", data: encoder.encode(`# ${plan.title}\n\n${plan.generationSettings?.language === "en" ? "1. Read PRD.md and AGENT-HANDOFF.md.\n2. Follow the task references and dependencies in struktur.json.\n3. Verify acceptance criteria before marking tasks complete." : "1. Baca PRD.md dan AGENT-HANDOFF.md.\n2. Ikuti referensi tugas dan dependensi di struktur.json.\n3. Verifikasi kriteria penerimaan sebelum menandai tugas selesai."}\n`) },
+    { name: "PRD.md", data: encoder.encode(renderPrdMd(safePlan)) },
+    { name: "struktur.json", data: encoder.encode(JSON.stringify(safePlan, null, 2)) },
+    { name: "AGENT-HANDOFF.md", data: encoder.encode(renderAgentHandoff(safePlan)) },
+    { name: "generation-settings.json", data: encoder.encode(JSON.stringify(safePlan.generationSettings ?? legacyHandoff, null, 2)) },
+    { name: "README.md", data: encoder.encode(`# ${safePlan.title}\n\n${safePlan.generationSettings?.language === "en" ? "1. Read PRD.md and AGENT-HANDOFF.md.\n2. Follow the task references and dependencies in struktur.json.\n3. Verify acceptance criteria before marking tasks complete." : "1. Baca PRD.md dan AGENT-HANDOFF.md.\n2. Ikuti referensi tugas dan dependensi di struktur.json.\n3. Verifikasi kriteria penerimaan sebelum menandai tugas selesai."}\n`) },
   ];
-  for (const f of plan.features) {
-    files.push({ name: `fitur/${f.slug}.md`, data: encoder.encode(renderFeatureMd(f, plan.generationSettings?.language ?? "id")) });
+  for (const f of safePlan.features) {
+    files.push({ name: `fitur/${f.slug}.md`, data: encoder.encode(renderFeatureMd(f, safePlan.generationSettings?.language ?? "id")) });
   }
   return buildZip(files);
 }

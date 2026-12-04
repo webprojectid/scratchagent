@@ -7,6 +7,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import ts from "typescript";
 import { readRequestJson, RequestJsonError } from "@/lib/request-json";
+import { assessContentSafety } from "@/lib/content-safety";
+import { isDisposableEmail } from "@/lib/email-guard";
 
 function routeFixture(file: string, mocks: Record<string, unknown>) {
   const fixtureModule = { exports: {} as Record<string, (request: Request, context?: unknown) => Promise<Response>> };
@@ -19,11 +21,11 @@ function routeFixture(file: string, mocks: Record<string, unknown>) {
   return fixtureModule.exports;
 }
 
-function generationEntry(schedulingFails = false, options: { authenticated?: boolean; legacy?: boolean; tier?: "free" | "pro"; emailVerified?: boolean; noQuota?: boolean } = {}) {
+function generationEntry(schedulingFails = false, options: { authenticated?: boolean; legacy?: boolean; tier?: "free" | "pro"; emailVerified?: boolean; noQuota?: boolean; email?: string } = {}) {
   const calls: string[] = [];
   const identities: (string | undefined)[] = [];
   let charged = 0;
-  const user = { userId: randomUUID(), email: "fixture@example.test", via: "session", emailVerified: options.emailVerified };
+  const user = { userId: randomUUID(), email: options.email ?? "fixture@example.test", via: "session", emailVerified: options.emailVerified };
   const routes = routeFixture("src/app/api/generate/route.ts", {
     "@/lib/write-origin": { writeOriginGate: () => null },
     "@/lib/llm-config": { resolveLlmProviders: async () => [{ baseUrl: "https://provider.example/v1", apiKey: "fixture", models: ["model"] }] },
@@ -37,7 +39,7 @@ function generationEntry(schedulingFails = false, options: { authenticated?: boo
     "@/lib/storage": { savePlan: async () => calls.push("save"), deletePlan: async () => calls.push("delete") },
     "@/lib/quota": { consumeQuota: async () => { if (options.noQuota) return null; charged++; return { userId: user.userId, tier: options.tier ?? "free", eventId: "fixture" }; }, refundQuota: async () => calls.push("refund") },
     "@/lib/billing": { getAccountState: async () => ({ tier: options.tier ?? "free" }), isAdminEmail: () => false },
-    "@/lib/security": { getClientIp: async () => "fixture", blockedIpResponse: async () => null, RATE_LIMITS: { generate: { limit: 10, windowMs: 600000 } }, rateLimit: () => null, clientKey: () => "fixture", logSecurity: async () => {} },
+    "@/lib/security": { getClientIp: async () => "fixture", blockedIpResponse: async () => null, RATE_LIMITS: { generate: { limit: 10, windowMs: 600000 } }, rateLimit: () => null, clientKey: () => "fixture", logSecurity: async () => {}, assessContentSafety, isDisposableEmail, recordIllegalContentViolation: async () => ({ strikes: 1, banned: false }) },
   });
   return { calls, identities, charged: () => charged, invoke: (body = JSON.stringify({ brief: "Fixture plan", techPrefs: { mode: "auto" } })) => routes.POST(new Request("https://example.test/api/generate", { method: "POST", body })) };
 }
@@ -54,7 +56,12 @@ test("unauthenticated generation rejects valid, malformed and empty bodies befor
 });
 
 test("authenticated malformed, invalid and oversized input never starts or charges generation", async () => {
-  for (const [body, status, code] of [["{broken", 400, "INVALID_JSON"], ["{}", 400, "INVALID_INPUT"], ["x".repeat(65_537), 413, "PAYLOAD_TOO_LARGE"]] as const) {
+  const tooManyAnswers = JSON.stringify({
+    brief: "Valid project brief",
+    techPrefs: { mode: "auto" },
+    answers: Array.from({ length: 13 }, (_, i) => ({ question: `Q${i}`, answer: `A${i}` })),
+  });
+  for (const [body, status, code] of [["{broken", 400, "INVALID_JSON"], ["{}", 400, "INVALID_INPUT"], [tooManyAnswers, 400, "INVALID_INPUT"], ["x".repeat(65_537), 413, "PAYLOAD_TOO_LARGE"]] as const) {
     const fixture = generationEntry();
     const response = await fixture.invoke(body);
     assert.equal(response.status, status);
@@ -62,6 +69,22 @@ test("authenticated malformed, invalid and oversized input never starts or charg
     assert.equal(fixture.charged(), 0);
     assert.deepEqual(fixture.calls, []);
   }
+});
+
+test("illegal briefs and disposable email accounts are rejected before charging quota or scheduling LLM work", async () => {
+  const illegalFixture = generationEntry();
+  const illegalRes = await illegalFixture.invoke(JSON.stringify({ brief: "Buat situs slot gacor dan bandar togel online", techPrefs: { mode: "auto" } }));
+  assert.equal(illegalRes.status, 422);
+  assert.equal((await illegalRes.json()).code, "CONTENT_POLICY_VIOLATION");
+  assert.equal(illegalFixture.charged(), 0);
+  assert.deepEqual(illegalFixture.calls, []);
+
+  const disposableFixture = generationEntry(false, { email: "farmer99@yopmail.com" });
+  const dispRes = await disposableFixture.invoke(JSON.stringify({ brief: "Aplikasi kasir toko buku", techPrefs: { mode: "auto" } }));
+  assert.equal(dispRes.status, 403);
+  assert.equal((await dispRes.json()).code, "DISPOSABLE_EMAIL");
+  assert.equal(disposableFixture.charged(), 0);
+  assert.deepEqual(disposableFixture.calls, []);
 });
 
 test("body identity is ignored in production and remains available only in legacy development", async () => {

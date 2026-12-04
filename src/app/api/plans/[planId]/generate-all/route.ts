@@ -121,9 +121,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
       return NextResponse.json({ ok: true, alreadyRunning: true });
     }
 
-    // Teruskan identitas request asli (Bearer token / cookie) ke self-fetch
-    // generate-tasks — dulu loop manggil tanpa auth dan 401 semua diam-diam.
-    const authHeaders: Record<string, string> = { "Content-Type": "application/json" };
+    // Teruskan identitas request asli (Bearer token / cookie) + Origin ke self-fetch
+    // generate-tasks — menjaga CSRF sameOrigin gate tetap terpenuhi di production.
+    const requestOrigin = new URL(request.url).origin;
+    const authHeaders: Record<string, string> = { "Content-Type": "application/json", Origin: requestOrigin };
     const bearer = request.headers.get("authorization");
     if (bearer) authHeaders.Authorization = bearer;
     const cookie = request.headers.get("cookie");
@@ -131,7 +132,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
 
     // Fire-and-forget: loop jalan di server process, request balas langsung.
     const legacyIdentity = user?.via === "legacy-dev" ? user.email ?? user.userId : undefined;
-    after(() => generateAllTasks(planId, ownerId, authHeaders, new URL(request.url).origin, lease, legacyIdentity));
+    after(() => generateAllTasks(planId, ownerId, authHeaders, requestOrigin, lease, legacyIdentity));
 
     return NextResponse.json({ ok: true, started: true, features: (plan.features ?? []).length });
   } catch (error) {

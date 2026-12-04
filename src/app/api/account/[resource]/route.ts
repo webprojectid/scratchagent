@@ -6,6 +6,7 @@ import { accountSettingsPatchSchema } from "@/lib/account-preferences";
 import { getAccountSettings, saveAccountSettings, listLibrary, saveLibrary, deleteLibrary, listActivity, readNotifications, accountUsage, listSessions, revokeOtherSessions, exportAccountData, recordAccountActivity } from "@/lib/account-store";
 import { planOwnerKey } from "@/lib/api-auth";
 import { getAccountDetail } from "@/lib/billing";
+import { assessContentSafety, getClientIp, recordIllegalContentViolation } from "@/lib/security";
 type Context = { params: Promise<{ resource: string }> };
 const itemSchema = z.object({ id: z.uuid().optional(), kind: z.enum(["brief", "template", "reference"]), title: z.string().trim().min(1).max(120), content: z.string().trim().min(3).max(12_000) }).strict();
 export async function GET(request: Request, context: Context) {
@@ -50,6 +51,12 @@ export async function POST(request: Request, context: Context) {
     const { resource } = await context.params;
     if (resource === "library") {
       const input = await parseAccountBody(request, itemSchema);
+      const safety = assessContentSafety([input.title, input.content]);
+      if (!safety.allowed) {
+        const ip = await getClientIp(request);
+        await recordIllegalContentViolation({ userId: user.userId, email: user.email, ip, route: "/api/account/library", assessment: safety, request });
+        return NextResponse.json({ error: apiText(safety.message ?? "Item ditolak karena melanggar kebijakan keamanan."), code: "CONTENT_POLICY_VIOLATION" }, { status: 422 });
+      }
       if (!input.id && (await listLibrary(user.userId)).length >= 200) return NextResponse.json({ error: apiText("Pustaka maksimal 200 item. Hapus item yang tidak dipakai.") }, { status: 409 });
       const item = await saveLibrary(user.userId, input);
       return item ? NextResponse.json(item) : NextResponse.json({ error: apiText("Item tidak ditemukan.") }, { status: 404 });
