@@ -5,7 +5,15 @@ import { publicProviderFetch } from "./provider-network";
 import { defaultHandoff, legacyHandoff, handoffInstructions, type HandoffSettings } from "./account-preferences";
 import { z } from "zod";
 import { checkpointedSection, GenerationPaused, generationSliceDeadline } from "./generation-checkpoint";
-import { generationContracts, repairRequest, reviewRepairRequest, schemaRepairFeedback } from "./generation-contract";
+import { generationContracts, repairRequest, reviewRepairRequest, schemaRepairFeedback, truncationRetryRequest } from "./generation-contract";
+import {
+  isReasoningStarved,
+  isUnsupportedReasoningParamError,
+  markReasoningEffortUnsupported,
+  reasoningParamsForStage,
+  stageMaxTokens,
+  supportsReasoningEffort,
+} from "./llm-reasoning";
 import { extractGenerationJson, normalizeGeneratedText } from "./generation-json";
 import {
   applyArchFallback,
@@ -61,11 +69,40 @@ const fastSubfeatureSchema = z.object({
   tujuan: z.string().default(""),
   selesai_bila: z.array(z.string()).nullish().transform((value) => value ?? []),
 });
-const fastPlanSchema = z.object({
+const fastRequirementSchema = z.object({
+  id: z.string().default(""),
+  statement: z.string().min(1),
+  priority: z.string().optional(),
+  verification: z.array(z.string()).optional(),
+});
+const fastDecisionSchema = z.object({
+  id: z.string().default(""),
+  topic: z.string().min(1),
+  status: z.string().default("open"),
+  value: z.string().min(1),
+});
+const fastEntitySchema = z.object({
+  name: z.string().min(1),
+  fields: z.array(z.string()).default([]),
+});
+const fastSpecSchema = z.object({
   title: z.string(),
+  problem: z.string().optional(),
+  audiences: z.array(z.string()).nullish().transform((value) => value ?? []),
+  outcomes: z.array(z.string()).nullish().transform((value) => value ?? []),
+  requirements: z.array(fastRequirementSchema).nullish().transform((value) => value ?? []),
+  decisions: z.array(fastDecisionSchema).nullish().transform((value) => value ?? []),
+  entities: z.array(fastEntitySchema).nullish().transform((value) => value ?? []),
+  assumptions: z.array(z.string()).nullish().transform((value) => value ?? []),
+  stack: z.array(z.string().min(1)).default([]),
+  _fallback: z.boolean().optional(),
+});
+const fastFeaturesSchema = z.object({
+  title: z.string().default(""),
   assumptions: z.array(z.string()).nullish().transform((value) => value ?? []),
   stack: z.array(z.string().min(1)).default([]),
   features: z.array(featureSchema.extend({ sub_features: z.array(fastSubfeatureSchema).default([]) })).min(2),
+  _fallback: z.boolean().optional(),
 });
 
 const archSchema = z.object({
@@ -231,6 +268,8 @@ interface LlmCallOptions<T> {
   deadline?: number;
   /** Some OpenAI-compatible providers accept streams but never finish them. */
   preferNonStream?: boolean;
+  /** Enable deeper architectural reasoning and 16k output headroom for Pro tier. */
+  deepReasoning?: boolean;
   maxModels?: number;
   /** Cached server-owned value used only after every configured model fails. */
   fallback?: () => T;
@@ -243,8 +282,12 @@ class QualityError extends Error {
   }
 }
 class LLMOutputTruncatedError extends Error {
-  constructor(readonly partialContent: string) {
-    super("The provider stopped at its output limit before completing the response.");
+  constructor(readonly partialContent: string, readonly reasoningStarved = false) {
+    super(
+      reasoningStarved
+        ? "The provider spent its output limit on reasoning before completing JSON."
+        : "The provider stopped at its output limit before completing the response.",
+    );
     this.name = "LLMOutputTruncatedError";
   }
 }
@@ -288,13 +331,16 @@ async function attemptOnce<T>(
   options: LlmCallOptions<T>,
   feedback?: string[],
   previousDraft?: string,
+  truncatedRetry = false,
 ): Promise<T> {
   const { baseUrl, apiKey, model } = cfg;
+  const stage = options.stage ?? "outline";
+  const deepReasoning = options.deepReasoning === true;
   const configuredTimeout = Number(process.env.LLM_TIMEOUT_MS);
   const stageTimeout = Number.isFinite(configuredTimeout) && configuredTimeout > 0
     ? configuredTimeout
-    : options.stage === "outline" || options.stage === "subfeatures" || options.stage === "architecture" || options.stage === "database" || options.stage === "requirements" || options.stage === "discovery" || options.stage === "tasks" || options.stage === "review"
-      ? 120_000
+    : stage === "outline" || stage === "subfeatures" || stage === "architecture" || stage === "database" || stage === "requirements" || stage === "discovery" || stage === "tasks" || stage === "review"
+      ? (deepReasoning ? 165_000 : 120_000)
       : 60_000;
   const timeoutMs = Math.max(1, Math.min(stageTimeout, (options.deadline ?? Infinity) - Date.now()));
   // Siklus kedua pakai varian prompt: hindari replay respons rusak yang
@@ -302,51 +348,92 @@ async function attemptOnce<T>(
   // benar. Nonce bikin varian unik supaya gak ikut ter-cache.
   const userContent = cycle === 0
     ? prompt
-    : (options.stage === 'review' ? reviewRepairRequest : repairRequest)(prompt, feedback ?? ["Return complete JSON with the required field types"], previousDraft);
+    : stage === "review"
+      ? reviewRepairRequest(prompt, feedback ?? ["Return complete JSON with the required field types"], previousDraft)
+      : truncatedRetry
+        ? truncationRetryRequest(prompt, feedback ?? ["The provider reached its output limit before completing JSON"])
+        : repairRequest(prompt, feedback ?? ["Return complete JSON with the required field types"], previousDraft);
   const controller = new AbortController();
   const useStream = !options.preferNonStream && !unreliableStreams.has(model);
-  // Some OpenAI-compatible providers accept a stream but never finish it.
-  // Reserve a meaningful part of this model's slice for the non-stream retry,
-  // without cutting off normal slow streams as aggressively as the old 25s cap.
-  const streamBudgetMs = Math.max(20_000, Math.floor(timeoutMs * 0.55));
-  const timeout = setTimeout(() => controller.abort(), useStream ? streamBudgetMs : timeoutMs);
   const start = Date.now();
+  const wallDeadline = start + timeoutMs;
+  const STREAM_IDLE_MS = 30_000;
+  let streamReceivedChunks = false;
+  // Activity-based idle watchdog for streaming: aborts stalled streams in 30s
+  // while letting healthy active streams run up to the full `timeoutMs` without
+  // hitting reverse-proxy / Cloudflare Tunnel 100s non-stream buffering limits.
+  let timeout = setTimeout(() => controller.abort(), useStream ? Math.min(timeoutMs, STREAM_IDLE_MS) : timeoutMs);
+  const touchStreamActivity = (receivedChunk = false) => {
+    if (!useStream) return;
+    if (receivedChunk) streamReceivedChunks = true;
+    clearTimeout(timeout);
+    const remaining = wallDeadline - Date.now();
+    if (remaining <= 0) {
+      controller.abort();
+      return;
+    }
+    timeout = setTimeout(() => controller.abort(), Math.min(STREAM_IDLE_MS, remaining));
+  };
   let metricStart = start;
   let draft: string | undefined;
   const earlierMetrics: GenerationRequestMetric[] = [];
-  let metric: GenerationRequestMetric = { id: crypto.randomUUID(), stage: options.stage ?? "outline", model, startedAt: new Date(start).toISOString(), durationMs: 0, status: "failed", httpStatus: null, requestId: null, repair: cycle > 0, tokensIn: null, tokensOut: null, cachedTokens: null, reasoningTokens: null };
+  let metric: GenerationRequestMetric = { id: crypto.randomUUID(), stage, model, startedAt: new Date(start).toISOString(), durationMs: 0, status: "failed", httpStatus: null, requestId: null, repair: cycle > 0, tokensIn: null, tokensOut: null, cachedTokens: null, reasoningTokens: null };
   if (usage && !usage.models.includes(model)) usage.models.push(model);
-  console.log(`[LLM] ${options.stage ?? "outline"} request (model: ${model}, cycle ${cycle + 1})`);
-  const requestPayload = {
+  console.log(`[LLM] ${stage} request (model: ${model}, cycle ${cycle + 1})`);
+  const thinkingDirective = "Keep internal deliberation brief and direct; invest detail into the concrete JSON specification itself.";
+  const basePayload = {
     model,
     messages: [
-      { role: "system", content: `${stageRoles[options.stage ?? "outline"]} Return one valid JSON object only. Use double-quoted keys and strings, with no prose, comments, or trailing commas outside JSON. Escape newlines and quotes inside strings. Preserve confirmed user facts, chosen language, and the exact requested field names. JSON FIELD TYPES: ${generationContracts[options.stage ?? "outline"]} Never output objects where strings are required. Keep each criterion concise and observable. Do not invent numeric targets, durations, fees, percentages or business-policy defaults, even inside a proposed assumption. When no value is supplied by the user, state an open configurable decision WITHOUT a sample number. Keep confirmed numeric values exactly as supplied. Do not log or display passwords, password hashes or hash fragments. RLS controls row authorization; validate input formats with explicit application or database constraints. Never invent built-in database catalogs or extensions.` },
+      { role: "system", content: `${stageRoles[stage]} Return one valid JSON object only. ${thinkingDirective} Use double-quoted keys and strings, with no prose, comments, or trailing commas outside JSON. Escape newlines and quotes inside strings. Preserve confirmed user facts, chosen language, and the exact requested field names. JSON FIELD TYPES: ${generationContracts[stage]} Never output objects where strings are required. Keep each criterion concise and observable. Do not invent numeric targets, durations, fees, percentages or business-policy defaults, even inside a proposed assumption. When no value is supplied by the user, state an open configurable decision WITHOUT a sample number. Keep confirmed numeric values exactly as supplied. Do not log or display passwords, password hashes or hash fragments. RLS controls row authorization; validate input formats with explicit application or database constraints. Never invent built-in database catalogs or extensions.` },
       { role: "user", content: userContent },
     ],
     temperature: 0.2,
-    max_tokens: options.stage === "tasks" ? 16384 : options.stage === "subfeatures" || options.stage === "discovery" ? 8192 :
-      options.stage === "database" || options.stage === "requirements" || options.stage === "review" ? 8192 : 4096,
+    max_tokens: stageMaxTokens(stage, truncatedRetry, deepReasoning),
+  };
+  const buildBody = (stream: boolean, withReasoningEffort: boolean) =>
+    JSON.stringify(
+      withReasoningEffort
+        ? { ...basePayload, ...reasoningParamsForStage(stage, deepReasoning), stream }
+        : { ...basePayload, stream },
+    );
+  const postCompletion = async (stream: boolean, signal: AbortSignal): Promise<Response> => {
+    const useReasoning = supportsReasoningEffort(baseUrl, model);
+    const res = await publicProviderFetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: buildBody(stream, useReasoning),
+      signal,
+    });
+    if (!res.ok && useReasoning && (res.status === 400 || res.status === 422)) {
+      const text = await res.clone().text().catch(() => "");
+      if (isUnsupportedReasoningParamError(res.status, text)) {
+        markReasoningEffortUnsupported(baseUrl, model);
+        console.warn(`[LLM] ${model} rejected reasoning_effort (${res.status}); retrying cleanly without it`);
+        return publicProviderFetch(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+          body: buildBody(stream, false),
+          signal,
+        });
+      }
+    }
+    return res;
   };
   let parsed: ParsedLLMResponse | undefined;
-  const recoverWithoutStream = async (reason: string): Promise<ParsedLLMResponse> => {
-    unreliableStreams.add(model);
+  const recoverWithoutStream = async (reason: string, markUnreliable = true): Promise<ParsedLLMResponse> => {
+    if (markUnreliable) unreliableStreams.add(model);
     metric.validationIssues = [reason];
     metric.durationMs = Date.now() - metricStart;
     earlierMetrics.push(metric);
     const recoveryStart = Date.now();
     metricStart = recoveryStart;
-    metric = { id: crypto.randomUUID(), stage: options.stage ?? "outline", model, startedAt: new Date(recoveryStart).toISOString(), durationMs: 0, status: "failed", httpStatus: null, requestId: null, repair: cycle > 0, tokensIn: null, tokensOut: null, cachedTokens: null, reasoningTokens: null };
-    console.warn(`[LLM] ${options.stage ?? "outline"} ${reason}; retrying ${model} without streaming`);
+    metric = { id: crypto.randomUUID(), stage, model, startedAt: new Date(recoveryStart).toISOString(), durationMs: 0, status: "failed", httpStatus: null, requestId: null, repair: cycle > 0, tokensIn: null, tokensOut: null, cachedTokens: null, reasoningTokens: null };
+    console.warn(`[LLM] ${stage} ${reason}; retrying ${model} without streaming`);
     const recoveryController = new AbortController();
     const remaining = Math.max(1_000, Math.min(timeoutMs, (options.deadline ?? Infinity) - Date.now()));
     const recoveryTimer = setTimeout(() => recoveryController.abort(), remaining);
     try {
-      const recovery = await publicProviderFetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ ...requestPayload, stream: false }),
-        signal: recoveryController.signal,
-      });
+      const recovery = await postCompletion(false, recoveryController.signal);
       metric.httpStatus = recovery.status;
       metric.requestId = recovery.headers.get("x-request-id") ?? recovery.headers.get("request-id");
       if (!recovery.ok) {
@@ -363,12 +450,8 @@ async function attemptOnce<T>(
 
   try {
     try {
-      const res = await publicProviderFetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ ...requestPayload, stream: useStream }),
-        signal: controller.signal,
-      });
+      const res = await postCompletion(useStream, controller.signal);
+      touchStreamActivity();
       metric.httpStatus = res.status;
       metric.requestId = res.headers.get("x-request-id") ?? res.headers.get("request-id");
       const elapsed = Date.now() - start;
@@ -381,11 +464,11 @@ async function attemptOnce<T>(
         throw new Error(`LLM gagal: HTTP ${res.status} dari ${model}`);
       }
       try {
-        parsed = await parseLLMResponse(res, { logDebug: false });
+        parsed = await parseLLMResponse(res, { logDebug: false, onActivity: () => touchStreamActivity(true) });
       } catch (error) {
         if (!useStream) throw error;
         if (error instanceof Error && error.name === "AbortError") {
-          parsed = await recoverWithoutStream("Provider stream timed out; retried without streaming");
+          parsed = await recoverWithoutStream("Provider stream timed out; retried without streaming", !streamReceivedChunks);
         } else if (error instanceof LLMStreamInterruptedError) {
           metric.durationMs = Date.now() - start;
           metric.tokensIn = error.usage?.prompt_tokens ?? null;
@@ -404,13 +487,19 @@ async function attemptOnce<T>(
       }
     } catch (error) {
       if (useStream && error instanceof Error && error.name === "AbortError") {
-        parsed = await recoverWithoutStream("Provider stream timed out; retried without streaming");
+        parsed = await recoverWithoutStream("Provider stream timed out; retried without streaming", !streamReceivedChunks);
       } else {
         throw error;
       }
     }
     if (!parsed) throw new Error(`LLM request failed for ${model}`);
-    if (useStream && !(parsed.content ?? "").trim() && parsed.mode === "streaming") {
+    if (
+      useStream &&
+      !(parsed.content ?? "").trim() &&
+      parsed.mode === "streaming" &&
+      parsed.finishReason !== "length" &&
+      !(parsed.reasoningLength ?? 0)
+    ) {
       parsed = await recoverWithoutStream("Provider returned an empty stream; retried without streaming");
     }
     draft = parsed.content ?? "";
@@ -423,7 +512,16 @@ async function attemptOnce<T>(
       usage.tokensIn += parsed.usage.prompt_tokens ?? 0;
       usage.tokensOut += parsed.usage.completion_tokens ?? 0;
     }
-    if (parsed.finishReason === "length") throw new LLMOutputTruncatedError(draft);
+    if (parsed.finishReason === "length") {
+      const starved = isReasoningStarved({
+        finishReason: parsed.finishReason,
+        content: draft,
+        reasoningTokens: metric.reasoningTokens,
+        tokensOut: metric.tokensOut,
+        reasoningLength: parsed.reasoningLength,
+      });
+      throw new LLMOutputTruncatedError(draft, starved);
+    }
     if (!(parsed.content ?? "").trim()) {
       metric.validationIssues = ["Provider returned an empty response"];
       throw new Error(`LLM returned an empty response from ${model}`);
@@ -432,8 +530,8 @@ async function attemptOnce<T>(
     try {
       decoded = JSON.parse(extractJson(parsed.content ?? ""));
     } catch (error) {
-      if (parsed.mode !== "streaming") throw error;
-      parsed = await recoverWithoutStream("Streamed response was not valid JSON; retried without streaming");
+      if (parsed.mode !== "streaming" || parsed.finishReason === "stop") throw error;
+      parsed = await recoverWithoutStream("Streamed response was not valid JSON; retried without streaming", !streamReceivedChunks);
       if (!(parsed.content ?? "").trim()) throw new Error(`LLM returned an empty response from ${model}`);
       decoded = JSON.parse(extractJson(parsed.content ?? ""));
     }
@@ -462,7 +560,7 @@ async function attemptOnce<T>(
       metric.validationIssues = schemaRepairFeedback(error);
       console.warn(`[LLM] ${options.stage ?? "outline"} schema issues`, JSON.stringify(schemaRepairFeedback(error)), String(draft ?? "").slice(0, 700));
     }
-    else if (error instanceof LLMOutputTruncatedError) metric.validationIssues = ["Provider reached its output limit before completing JSON"];
+    else if (error instanceof LLMOutputTruncatedError) metric.validationIssues = [error.reasoningStarved ? "Reasoning tokens consumed the output limit before completing JSON" : "Provider reached its output limit before completing JSON"];
     else if (error instanceof LLMStreamInterruptedError) {
       metric.validationIssues = ["Provider stream ended before completion"];
       draft = draft || error.partialContent || undefined;
@@ -524,11 +622,12 @@ async function callLlmUncached<T>(schema: z.ZodType<T>, prompt: string, usage?: 
     const entryOptions = { ...options, deadline: Date.now() + Math.max(1, Math.floor(remainingTime / remainingEntries)) };
     let feedback: string[] | undefined;
     let previousDraft: string | undefined;
+    let truncatedRetry = false;
     let maxCycles = options.stage === "review" ? 3 : 2;
     for (let cycle = 0; cycle < maxCycles; cycle++) {
       if (Date.now() >= entryOptions.deadline!) throw new Error("Generation section exceeded its time budget.");
       try {
-        const result = await attemptOnce(schema, prompt, entry, usage, cycle, entryOptions, feedback, previousDraft);
+        const result = await attemptOnce(schema, prompt, entry, usage, cycle, entryOptions, feedback, previousDraft, truncatedRetry);
         if (usage && !usage.models.includes(entry.model)) usage.models.push(entry.model);
         return result;
       } catch (error) {
@@ -540,16 +639,20 @@ async function callLlmUncached<T>(schema: z.ZodType<T>, prompt: string, usage?: 
         }
         const repairable = error instanceof QualityError || error instanceof z.ZodError || error instanceof LLMOutputTruncatedError ||
           (error instanceof Error && error.message.startsWith("JSON parsing gagal"));
-        if (repairable) rejectedIssues = error instanceof QualityError ? error.issues.slice(0, 24) : error instanceof z.ZodError ? schemaRepairFeedback(error) : error instanceof LLMOutputTruncatedError ? ["The provider reached its output limit before completing JSON. Return a concise complete object with every required field."] : [(error as Error).message];
+        if (repairable) rejectedIssues = error instanceof QualityError ? error.issues.slice(0, 24) : error instanceof z.ZodError ? schemaRepairFeedback(error) : error instanceof LLMOutputTruncatedError ? [error.reasoningStarved ? "Reasoning consumed the output limit before completing JSON. Skip long reasoning and return a concise complete object directly." : "The provider reached its output limit before completing JSON. Return a concise complete object with every required field."] : [(error as Error).message];
         const completeRecovery = repairable && cycle === 1 && maxCycles === 2 && !(error instanceof QualityError);
         if (completeRecovery) maxCycles = 3;
         if (repairable && cycle < maxCycles - 1) {
+          truncatedRetry = error instanceof LLMOutputTruncatedError;
           feedback = completeRecovery ? [...rejectedIssues!, "FORMAT RECOVERY: Return the complete corrected object, not a patch."] : rejectedIssues;
-          previousDraft = rejectedDrafts.get(error as object);
+          previousDraft = error instanceof LLMOutputTruncatedError && (error.reasoningStarved || !error.partialContent.trim())
+            ? undefined
+            : rejectedDrafts.get(error as object);
           console.warn(`[LLM] ${entry.model} ${options.stage ?? "outline"} gagal validasi, coba perbaiki bagian ini`);
           continue;
         }
         if (activeEntries.length === 1 && cycle === 0 && error instanceof Error && Date.now() + 10_000 < entryOptions.deadline!) {
+          truncatedRetry = false;
           feedback = error instanceof LLMStreamInterruptedError
             ? ["The previous provider stream was interrupted. Return one complete valid JSON object without relying on the cut-off response."]
             : ["The previous request failed. Return complete valid JSON"];
@@ -657,13 +760,30 @@ async function generateFastFreePlan(input: {
   answersBlock: string;
   enforcedBrief: string;
   warnings: string[];
+  preferNonStream?: boolean;
 }): Promise<GenerateResult> {
-  const { brief, techPrefs, answers, tier, handoff, usage, providers, limits, styleRule, stackHint, answersBlock, enforcedBrief, warnings } = input;
+  const { brief, techPrefs, answers, tier, handoff, usage, providers, limits, styleRule, stackHint, answersBlock, enforcedBrief, warnings, preferNonStream } = input;
   const language = handoff.language;
   const stack = techPrefs.mode === "custom"
     ? [techPrefs.frontend, techPrefs.backend, techPrefs.database, techPrefs.deployment].filter((item): item is string => !!item)
     : ["Next.js", "PostgreSQL", "Vercel"];
-  const fallbackPlan = () => {
+  const fallbackSpec = (): z.infer<typeof fastSpecSchema> => {
+    const spec = fallbackProductSpec(brief, answers, language);
+    const outline = fallbackOutline(brief, spec, tier, stack, language);
+    return {
+      title: outline.title,
+      problem: spec.problem,
+      audiences: spec.audiences,
+      outcomes: spec.outcomes,
+      requirements: spec.requirements.map(req => ({ id: req.id, statement: req.statement, priority: req.priority, verification: req.verification })),
+      decisions: spec.decisions.map(dec => ({ id: dec.id, topic: dec.topic, status: dec.status, value: dec.value })),
+      entities: spec.entities,
+      assumptions: outline.assumptions,
+      stack: outline.stack,
+      _fallback: true,
+    };
+  };
+  const fallbackFeatures = (): z.infer<typeof fastFeaturesSchema> => {
     const spec = fallbackProductSpec(brief, answers, language);
     const outline = fallbackOutline(brief, spec, tier, stack, language);
     return {
@@ -674,26 +794,46 @@ async function generateFastFreePlan(input: {
         ...feature,
         sub_features: fallbackSubfeatures(feature, limits.subFeatures[0] - (index === outline.features.length - 1 ? 1 : 0), [], language),
       })),
+      _fallback: true,
     };
   };
-  let plan: z.infer<typeof fastPlanSchema>;
-  try {
-    plan = await callLlm(fastPlanSchema,
-      `${enforcedBrief}\n${stackHint}${answersBlock}\n\n${styleRule}\nTulis SATU plan produk lengkap untuk free tier. Tentukan TEPAT ${limits.features[0]} fase dan TEPAT ${limits.subFeatures[0]} sub-fitur per fase. Jangan membuat bagian discovery, architecture, database, atau requirements terpisah. Setiap fase: title, icon, description, tujuan, tepat 2 selesai_bila, priority, requirement_ids, sub_features berisi tepat ${limits.subFeatures[0]} item {title,tujuan,2 selesai_bila,requirement_ids}. Gunakan requirement_ids R01, R02, dst secara konsisten. Jangan mengarang angka bisnis. Format: {"title":"...","assumptions":[],"stack":[],"features":[{"title":"...","icon":"...","description":"...","tujuan":"...","selesai_bila":[],"priority":"high","requirement_ids":["R01"],"sub_features":[{"title":"...","tujuan":"...","selesai_bila":[],"requirement_ids":["R01"]}]}]}`,
+  const maxFastPhases = Math.min(6, limits.features[1]);
+  // Wave 1 splits into 2 focused parallel calls (~1.5k-2.5k tokens each) so neither
+  // hits model/tunnel timeouts while keeping rich productSpec + phases + sub-features.
+  const [specResult, featuresResult] = await Promise.all([
+    callLlm(
+      fastSpecSchema,
+      `Brief: ${brief}\n${stackHint}${answersBlock}\n\n${styleRule}\nExtract a concise product specification grounded in this brief: short brand title, 1-2 sentence problem, 2-4 audiences, 2-4 outcomes, 4-8 core requirements (R01..R08, 1 sentence each), 1-3 open decisions (no invented numbers), 2-6 core entities with key fields, assumptions, and chosen stack. Format: {"title":"...","problem":"...","audiences":["..."],"outcomes":["..."],"requirements":[{"id":"R01","statement":"..."}],"decisions":[{"id":"D01","topic":"...","status":"open","value":"..."}],"entities":[{"name":"entity_name","fields":["id","..."]}],"assumptions":[],"stack":[]}`,
       usage,
-      { stage: "subfeatures", providers, preferNonStream: true, maxModels: 1, deadline: Date.now() + 120_000, fallback: () => {
-        warnings.push(language === "en" ? "The fast plan uses a deterministic fallback. Review it before implementation." : "Plan fast memakai fallback deterministik. Tinjau sebelum implementasi.");
-        return fallbackPlan();
-      } },
-    );
-  } catch (error) {
-    if (error instanceof GenerationPaused) throw error;
-    console.warn("[generate] fast plan fallback:", error instanceof Error ? error.message : error);
-    warnings.push(language === "en" ? "The fast plan uses a deterministic fallback. Review it before implementation." : "Plan fast memakai fallback deterministik. Tinjau sebelum implementasi.");
-    plan = fallbackPlan();
+      { stage: "discovery", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 90_000, fallback: fallbackSpec },
+    ).catch(error => {
+      if (error instanceof GenerationPaused) throw error;
+      console.warn("[generate] fast spec fallback:", error instanceof Error ? error.message : error);
+      return fallbackSpec();
+    }),
+    callLlm(
+      fastFeaturesSchema,
+      `${enforcedBrief}\n${stackHint}${answersBlock}\n\n${styleRule}\nDesign ${limits.features[0]} to ${maxFastPhases} distinct workflow phases (features) for this product, with ${limits.subFeatures[0]} to ${limits.subFeatures[0] + 1} concise, testable sub-features per phase (final phase gets ${limits.subFeatures[0] - 1} sub-features because QA is added by server). Keep each description/tujuan to 1 crisp sentence and each selesai_bila list to 2 observable criteria. Tag with R01, R02, etc. Do not invent numbers. Format: {"title":"...","assumptions":[],"stack":[],"features":[{"title":"...","icon":"...","description":"...","tujuan":"...","selesai_bila":["...","..."],"priority":"high","requirement_ids":["R01"],"sub_features":[{"title":"...","tujuan":"...","selesai_bila":["...","..."],"requirement_ids":["R01"]}]}]}`,
+      usage,
+      { stage: "subfeatures", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 105_000, fallback: fallbackFeatures },
+    ).catch(error => {
+      if (error instanceof GenerationPaused) throw error;
+      console.warn("[generate] fast features fallback:", error instanceof Error ? error.message : error);
+      return fallbackFeatures();
+    }),
+  ]);
+  if (specResult._fallback) {
+    warnings.push(language === "en"
+      ? "The discovery contract uses a deterministic fallback. Review the requirements before implementation."
+      : "Kontrak discovery memakai fallback deterministik. Tinjau requirement sebelum implementasi.");
   }
-  const fill = fallbackPlan();
-  const candidates: FastPlanFeature[] = plan.features.slice(0, limits.features[0]).map(feature => ({
+  if (featuresResult._fallback) {
+    warnings.push(language === "en"
+      ? "The fast plan uses a deterministic fallback. Review it before implementation."
+      : "Plan fast memakai fallback deterministik. Tinjau sebelum implementasi.");
+  }
+  const fill = fallbackFeatures();
+  const candidates: FastPlanFeature[] = featuresResult.features.slice(0, limits.features[1]).map(feature => ({
     ...feature,
     sub_features: [...(feature.sub_features ?? [])],
   }));
@@ -705,7 +845,23 @@ async function generateFastFreePlan(input: {
     candidates.push(feature);
   }
   const specBase = fallbackProductSpec(brief, answers, language);
-  const requirements = [...specBase.requirements];
+  const allowedVerif = new Set(["success", "failure", "duplicate", "concurrency", "recovery"]);
+  const llmReqs: ProductSpec["requirements"] = (specResult.requirements ?? [])
+    .filter(req => req.statement.trim().length >= 5)
+    .map((req, index) => {
+      const id = /^R\d{2,3}$/i.test(req.id.trim()) ? req.id.trim().toUpperCase() : `R${String(index + 1).padStart(2, "0")}`;
+      const priority = req.priority === "should" || req.priority === "could" ? req.priority : "must";
+      const verif = (req.verification ?? []).filter((v): v is "success" | "failure" | "duplicate" | "concurrency" | "recovery" => allowedVerif.has(v));
+      return {
+        id,
+        statement: req.statement.trim().slice(0, 800),
+        sourceQuote: brief.slice(0, 800),
+        priority,
+        dependsOn: [],
+        verification: verif.length ? verif : ["success", "failure"],
+      };
+    });
+  const requirements = llmReqs.length >= 2 ? [...llmReqs] : [...specBase.requirements];
   const known = new Set(requirements.map(requirement => requirement.id));
   for (const [index, feature] of candidates.entries()) {
     if (!feature.requirement_ids.length) feature.requirement_ids = [requirements[index % requirements.length].id];
@@ -722,16 +878,38 @@ async function generateFastFreePlan(input: {
       });
     }
     feature.requirement_ids = feature.requirement_ids.map(id => known.has(id) ? id : feature.requirement_ids[0]);
-    const target = limits.subFeatures[0] - (index === candidates.length - 1 ? 1 : 0);
-    feature.sub_features = feature.sub_features.slice(0, target);
-    if (feature.sub_features.length < target) {
-      feature.sub_features.push(...fallbackSubfeatures(feature, target - feature.sub_features.length, feature.sub_features, language));
+    const isLast = index === candidates.length - 1;
+    const minSub = limits.subFeatures[0] - (isLast ? 1 : 0);
+    const maxSub = limits.subFeatures[1] - (isLast ? 1 : 0);
+    feature.sub_features = feature.sub_features.slice(0, maxSub);
+    if (feature.sub_features.length < minSub) {
+      feature.sub_features.push(...fallbackSubfeatures(feature, minSub - feature.sub_features.length, feature.sub_features, language));
     }
     for (const sub of feature.sub_features) {
       if (!sub.requirement_ids.length) sub.requirement_ids = [feature.requirement_ids[0]];
     }
   }
-  const productSpec: ProductSpec = { ...specBase, requirements: requirements.slice(0, 30) };
+  const llmDecisions: ProductSpec["decisions"] = (specResult.decisions ?? [])
+    .filter(d => d.topic.trim() && d.value.trim())
+    .map((d, index) => ({
+      id: /^D\d{2,3}$/i.test(d.id.trim()) ? d.id.trim().toUpperCase() : `D${String(index + 1).padStart(2, "0")}`,
+      topic: d.topic.trim().slice(0, 200),
+      status: d.status === "confirmed" || d.status === "proposed" ? d.status : "open",
+      value: d.value.trim().slice(0, 800),
+      sourceQuote: "",
+    }));
+  const llmEntities: ProductSpec["entities"] = (specResult.entities ?? [])
+    .filter(e => e.name.trim())
+    .map(e => ({ name: e.name.trim(), fields: e.fields.length ? e.fields : ["id"] }));
+  const productSpec: ProductSpec = {
+    ...specBase,
+    problem: specResult.problem?.trim() ? specResult.problem.trim().slice(0, 800) : specBase.problem,
+    audiences: specResult.audiences.length ? specResult.audiences.slice(0, 8) : specBase.audiences,
+    outcomes: specResult.outcomes.length ? specResult.outcomes.slice(0, 6) : specBase.outcomes,
+    requirements: requirements.slice(0, 30),
+    decisions: llmDecisions.length ? llmDecisions : specBase.decisions,
+    entities: llmEntities.length ? llmEntities : specBase.entities,
+  };
   const features = candidates.map((feature, index) => ({
     requirementIds: feature.requirement_ids,
     slug: feature.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `phase-${index + 1}`,
@@ -750,27 +928,85 @@ async function generateFastFreePlan(input: {
       tasks: [],
     })),
   }));
-  const context = JSON.stringify({ brief, product: plan.title, productSpec, stack, features: features.map(({ title, description, tujuan, selesaiBila }) => ({ title, description, tujuan, selesai_bila: selesaiBila })) });
+  const chosenTitle =
+    (!specResult._fallback && specResult.title.trim()) ||
+    (!featuresResult._fallback && featuresResult.title.trim()) ||
+    specResult.title ||
+    featuresResult.title;
+  const resolvedStack =
+    (!specResult._fallback && specResult.stack.length ? specResult.stack : null) ??
+    (!featuresResult._fallback && featuresResult.stack.length ? featuresResult.stack : null) ??
+    stack;
+  const mergedAssumptions = [
+    ...new Set([
+      ...(specResult._fallback ? [] : specResult.assumptions),
+      ...(featuresResult._fallback ? [] : featuresResult.assumptions),
+    ]),
+  ];
+  const context = JSON.stringify({
+    brief,
+    product: chosenTitle,
+    productSpec,
+    stack: resolvedStack,
+    features: features.map(({ title, description, tujuan, selesaiBila, subFeatures }) => ({
+      title,
+      description,
+      tujuan,
+      selesai_bila: selesaiBila,
+      sub_features: subFeatures.map(s => s.title),
+    })),
+  });
   const fallbackSection = () => null as unknown;
-  const [archData, dbData] = await Promise.all([
-    callLlm(archSchema, `Product context: ${context}\n\n${styleRule} Tulis arsitektur spesifik untuk produk ini dalam 2 paragraf dan flowchart Mermaid. Format: {"paragraphs":["..."],"mermaid":"flowchart TD\\n..."}`, usage, { stage: "architecture", providers, preferNonStream: true, maxModels: 1, deadline: Date.now() + 60_000, fallback: fallbackSection as () => z.infer<typeof archSchema> }).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
-    callLlm(dbSchema, `Product context: ${context}\n\n${styleRule} Tulis database schema spesifik untuk produk ini, tabel kanonik, field, relasi, invariant, dan ERD Mermaid. Format: {"invariants":["..."],"tables":[{"name":"...","purpose":"...","fields":["..."],"constraints":[],"relationships":[],"supporting":false,"requirementIds":["R01"],"parentEntities":[]}],"mermaid":"erDiagram\\n..."}`, usage, { stage: "database", providers, preferNonStream: true, maxModels: 1, deadline: Date.now() + 60_000, fallback: fallbackSection as () => z.infer<typeof dbSchema> }).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
+  // Wave 2 runs all 3 PRD sections in parallel inside one concurrency-3 slice.
+  const [archData, dbData, reqData] = await Promise.all([
+    callLlm(
+      archSchema,
+      `Product context: ${context}\n\n${styleRule}\nWrite a concise, product-specific system architecture in 2-3 paragraphs (component responsibilities, end-to-end data flow, auth & error recovery) plus a compact Mermaid flowchart matching the real product components. Return raw Mermaid without backtick fences. Format: {"paragraphs":["...","..."],"mermaid":"flowchart TD\\n..."}`,
+      usage,
+      { stage: "architecture", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 90_000, fallback: fallbackSection as () => z.infer<typeof archSchema> },
+    ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
+    callLlm(
+      dbSchema,
+      `Product context: ${context}\n\n${styleRule}\nWrite a concise, product-specific database schema blueprint (3-7 core tables, essential columns with types, keys/constraints, relationships, 3-5 data invariants, and a compact Mermaid erDiagram matching those tables). Return raw Mermaid without backtick fences. Format: {"invariants":["..."],"tables":[{"name":"...","purpose":"...","fields":["id uuid PK"],"constraints":[],"relationships":[],"supporting":false,"requirementIds":["R01"],"parentEntities":[]}],"mermaid":"erDiagram\\n..."}`,
+      usage,
+      { stage: "database", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 95_000, fallback: fallbackSection as () => z.infer<typeof dbSchema> },
+    ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
+    callLlm(
+      reqSchema,
+      `Product context: ${context}\n\n${styleRule}\nWrite concise, product-specific user flows (covering every requirement ID and key error paths), 6-10 concrete functional requirements prefixed with [Rxx], 4-6 observable non-functional requirements (no invented numeric SLAs), and 1-sentence rationale per stack item. Format: {"user_flow":[{"title":"...","requirementIds":["R01"],"steps":["..."]}],"requirements":{"fungsional":["[R01] ..."],"non_fungsional":["..."]},"tech_stack":[{"name":"...","desc":"..."}]}`,
+      usage,
+      { stage: "requirements", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 90_000, fallback: fallbackSection as () => z.infer<typeof reqSchema> },
+    ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
   ]);
-  const requirementData = fallbackRequirements(productSpec, candidates, stack, language);
+  const fallbackReqs = fallbackRequirements(productSpec, candidates, resolvedStack, language);
+  const requirementData = reqData && reqData.requirements.fungsional.length >= 2 && reqData.user_flow.length >= 1
+    ? {
+        user_flow: reqData.user_flow,
+        requirements: {
+          fungsional: reqData.requirements.fungsional,
+          non_fungsional: reqData.requirements.non_fungsional.length ? reqData.requirements.non_fungsional : fallbackReqs.requirements.non_fungsional,
+        },
+        tech_stack: reqData.tech_stack.length ? reqData.tech_stack : fallbackReqs.tech_stack,
+      }
+    : fallbackReqs;
+  if (!reqData) {
+    warnings.push(language === "en"
+      ? "Requirements and flows use a deterministic fallback. Review them before implementation."
+      : "Requirements dan flow memakai fallback deterministik. Tinjau sebelum implementasi.");
+  }
   const arch = applyArchFallback(
-    { title: plan.title, stack, features: features as never },
+    { title: chosenTitle, stack: resolvedStack, features: features as never },
     archData?.architecture ?? "",
     dbData?.database_schema ?? "",
     { injectDiagrams: true, language },
   );
-  const resolvedStack = plan.stack.length ? plan.stack : stack;
   return {
     productSpec,
-    title: plan.title.split(/[:\u2013\u2014]|\s+-\s+/)[0].trim() || plan.title,
+    title: chosenTitle.split(/[:\u2013\u2014]|\s+-\s+/)[0].trim() || chosenTitle,
     brief,
     stack: resolvedStack,
     techStack: requirementData.tech_stack,
-    asumsi: [...plan.assumptions, ...(techPrefs.mode === "auto" ? [language === "en" ? "The tech stack is an AUTO-mode recommendation and has not been confirmed by the user." : "Tech stack adalah rekomendasi mode AUTO dan belum dikonfirmasi pengguna."] : [])],
+    asumsi: [...mergedAssumptions, ...(techPrefs.mode === "auto" ? [language === "en" ? "The tech stack is an AUTO-mode recommendation and has not been confirmed by the user." : "Tech stack adalah rekomendasi mode AUTO dan belum dikonfirmasi pengguna."] : [])],
     requirements: { fungsional: requirementData.requirements.fungsional, nonFungsional: requirementData.requirements.non_fungsional },
     userFlow: requirementData.user_flow,
     architecture: arch.architecture,
@@ -831,6 +1067,16 @@ const STYLE_RULE = `ATURAN GAYA PENULISAN:
    - Gunakan "endpoint", "browser", "link", "cache", "cookie", "setup", "deploy", "auth", "login", "dashboard", dll apa adanya.
 4. Tulis dengan suara profesional yang modern dan mudah dipindai pembaca Gen Z: kalimat aktif, singkat, jelas, tanpa slang, hype, pujian kosong, atau jargon pemasaran. Detail teknis dan kriteria uji tetap lengkap.`;
 
+const STYLE_RULE_EN = `WRITING STYLE RULES:
+1. Write without em/en dashes ("—" or "–"); use commas, periods, or colons instead.
+2. Write concisely and concretely like a senior engineer: active sentences, specific mechanisms, no filler, hype, or marketing fluff.
+3. Keep technical terms and acceptance criteria exact and verifiable.`;
+
+function styleRuleFor(handoff: HandoffSettings): string {
+  const base = handoff.language === "en" ? STYLE_RULE_EN : STYLE_RULE;
+  return base + "\n" + handoffInstructions(handoff) + "\n" + scopeGuidance() + "\n" + technicalGroundingRules;
+}
+
 // FIX v2: Enforce tier limits BEFORE calling LLM to avoid wasted tokens
 function getEnforcedBrief(brief: string, tier: Tier | string | null | undefined): string {
   const [minFeatures, maxFeatures] = structureLimits(tier).features;
@@ -867,9 +1113,9 @@ export async function generatePlanStructure(
   contextAnswers?: ContextAnswer[],
   tier: Tier | string | null | undefined = "free",
   handoff: HandoffSettings = defaultHandoff,
-  runtime: { preferNonStream?: boolean; fastFree?: boolean } = {},
+  runtime: { preferNonStream?: boolean; fastFree?: boolean; startedAtMs?: number; skipReviewAfterMs?: number } = {},
 ): Promise<GenerateResult> {
-  const styleRule = STYLE_RULE + "\n" + handoffInstructions(handoff) + "\n" + scopeGuidance() + "\n" + technicalGroundingRules;
+  const styleRule = styleRuleFor(handoff);
   const usage: LlmUsage = { tokensIn: 0, tokensOut: 0, models: [] };
   const providers = await resolveLlmProviders();
   // Batas struktur per tier: fase (fitur), sub-fitur per fitur, total task.
@@ -902,13 +1148,33 @@ export async function generatePlanStructure(
     return generateFastFreePlan({
       brief, techPrefs, answers: contextAnswers ?? [], tier, handoff, usage, providers, limits,
       styleRule, stackHint, answersBlock, enforcedBrief, warnings: structureWarnings,
+      preferNonStream: runtime.preferNonStream,
     });
   }
+  const isPro = tier === "pro";
+  const proDiscoveryDepth = isPro
+    ? "\nPRO PRINCIPAL SPECIFICATION DEPTH: Extract 12-16 granular, atomic, independently verifiable requirements covering primary actor flows, operator/admin controls, authorization boundaries, concurrency/conflict invariants, and failure recovery. Tag state-mutating, booking, payment, webhook, or concurrent workflows with multi-scenario verification (e.g. [\"success\",\"failure\",\"concurrency\",\"duplicate\",\"recovery\"]). Define 6-9 canonical domain entities with 6-10 concrete domain fields each (PK, FKs, ownership keys, status enums, timestamps, business attributes) rather than minimal ['id'] placeholders. Declare explicit state lifecycles in `states` for every stateful entity. Record concrete decisions (separating confirmed brief quotes from proposed technical mechanisms and open business questions without invented numbers), 4-6 operational risks with named owners, 3-4 metrics, and concise rollout (3-4 stages, 4-6 releaseChecks, 3-4 rollback steps)."
+    : "";
+  const proOutlineDepth = isPro
+    ? "\nPRO ARCHITECTURAL PHASE DEPTH: Design 10-13 cohesive, non-overlapping domain phases ordered by real data and workflow dependencies. Give each phase a concrete 2-3 sentence engineering description naming its actors, owned entities/APIs, and permission boundaries; a specific observable tujuan; and 4-6 falsifiable selesai_bila criteria specifying exact trigger, persisted state transition, UI outcome, and invalid/unauthorized/conflict rejection."
+    : "";
+  const proSubfeatureDepth = isPro
+    ? "\nPRO CAPABILITY GRANULARITY: Deliver 12-14 deeply specific, implementation-grade capabilities per phase (avoid generic CRUD labels). Name the concrete domain mechanism in each title, state the exact actor + server/UI mechanism + persisted state effect in `tujuan`, and write 2-3 falsifiable `selesai_bila` criteria covering both exact happy-path persistence and specific conflict, permission, or validation failure behavior without inventing numeric policies."
+    : "";
+  const proArchitectureDepth = isPro
+    ? "\nPRO SYSTEM ARCHITECTURE DEPTH: Write 4-5 distinct, deep engineering paragraphs covering: (1) Component topology, client/server rendering boundary, and session/RBAC enforcement points; (2) Critical transactional write paths, atomic conflict/race prevention, and state-machine enforcement; (3) Asynchronous workflows, webhook/callback idempotency, retry/reconciliation, and partial-failure compensation; (4) Hot-path query & indexing strategy, caching/invalidation boundaries, audit logging, and abuse/rate-limit protection. Draw a detailed multi-subgraph Mermaid `flowchart TD` (e.g. Client Layer, API & Domain Guards, Persistence & Async Workers) naming this product's real modules, endpoints, and core tables; quote any Mermaid node label containing parentheses or slashes."
+    : "";
+  const proDatabaseDepth = isPro
+    ? "\nPRO RELATIONAL SCHEMA DEPTH: Model the canonical entities from productSpec as a crisp, production-grade PostgreSQL blueprint (avoid inventing extra supporting:true tables unless strictly necessary; if supporting:true is used, parentEntities MUST name canonical entities linked in relationships). Keep `purpose` to 1 concise sentence, list 6-11 compact single-line `fields` per table (UUID, TIMESTAMPTZ, TEXT, INTEGER, NUMERIC, BOOLEAN, JSONB with NOT NULL / PK / FK ON DELETE rules), 2-4 concise `constraints` per table (CHECK on declared state enums, partial UNIQUE / EXCLUDE USING gist conflict guard, composite hot-path INDEX), 5-7 enforceable data/authorization invariants, and a clean typed Mermaid `erDiagram` so the entire JSON fits well within 7,500 tokens."
+    : "";
+  const proRequirementsDepth = isPro
+    ? "\nPRO END-TO-END FLOW & REQUIREMENT DEPTH: Map 8-13 concrete `user_flow` journeys covering every actor's primary workflows PLUS dedicated conflict, cancellation, verification, and failure-recovery journeys (4-6 concrete steps per flow tracing actor trigger -> request -> server validation & DB state change -> observable UI feedback). Write 12-18 traceable `[Rxx]` functional requirements (never exceed 18), 8-10 enforceable non-functional invariants (concurrency, idempotency, server/RLS authorization, audit trail, input validation, keyboard/mobile accessibility, failure recovery), and specific `tech_stack` rationales explaining the exact subsystem each technology powers in this product."
+    : "";
   let productSpecDraft;
   try {
     productSpecDraft = await callLlm(productSpecSchema,
-      `Brief: ${brief}\nConfirmed answers: ${JSON.stringify(contextAnswers ?? [])}\n${handoffInstructions(handoff)}\n${productSpecInstructions}\nExtract at least ${limits.features[0]} independently verifiable requirements. For sourceQuote, copy the exact spelling and punctuation from the user source, never paraphrase or correct informal spelling. Approved complete source for short briefs: ${JSON.stringify(brief.length <= 800 ? brief : "Use exact excerpts from the source above")}.`, usage,
-      { stage: "discovery", providers, preferNonStream: runtime.preferNonStream, validate: draft => { const source = [brief, ...(contextAnswers ?? []).map(answer => answer.answer)].join("\n"); Object.assign(draft, alignProductEvidence(draft, source)); return runtime.fastFree ? [] : validateProductSpec(draft, source); }, fallback: () => {
+      `Brief: ${brief}\nConfirmed answers: ${JSON.stringify(contextAnswers ?? [])}\n${handoffInstructions(handoff)}\n${productSpecInstructions}${proDiscoveryDepth}\nExtract at least ${limits.features[0]} independently verifiable requirements. For sourceQuote, copy the exact spelling and punctuation from the user source, never paraphrase or correct informal spelling. Approved complete source for short briefs: ${JSON.stringify(brief.length <= 800 ? brief : "Use exact excerpts from the source above")}.`, usage,
+      { stage: "discovery", providers, preferNonStream: runtime.preferNonStream, deepReasoning: isPro, validate: draft => { const source = [brief, ...(contextAnswers ?? []).map(answer => answer.answer)].join("\n"); Object.assign(draft, alignProductEvidence(draft, source)); return runtime.fastFree ? [] : validateProductSpec(draft, source); }, fallback: () => {
         structureWarnings.push(handoff.language === "en"
           ? "The discovery contract uses a deterministic fallback. Review the requirements before implementation."
           : "Kontrak discovery memakai fallback deterministik. Tinjau requirement sebelum implementasi.");
@@ -929,9 +1195,9 @@ export async function generatePlanStructure(
   try {
   one = await callLlm(
     stage1Schema,
-     `${enforcedBrief}\n${contractRule}\n${stackHint}${answersBlock}\n\nKamu adalah product manager senior. Buat PRD awal yang mendalam:\n${styleRule}\n1. Judul produk WAJIB nama brand yang diberikan pengguna jika ada. Bila belum ada, pilih nama singkat sesuai bahasa output. Jangan tempelkan deskripsi pada judul.\n2. Pisahkan fakta dari asumsi; jangan mengulang jawaban klarifikasi sebagai asumsi atau mengarang angka.\n3. Pilih stack sesuai kebutuhan; validasi biaya, kuota dan kapasitas sebelum launch. Setiap fase wajib requirement_ids dari kontrak.\n4. Daftar ${limits.features[0]} sampai ${limits.features[1]} fase. Pilih jumlah yang cukup untuk setiap workflow eksplisit; jangan paksa jumlah minimum bila hasilnya menggabungkan dua aktor atau alur yang tidak serumpun. Setiap kebutuhan eksplisit di brief harus terwakili sebagai prioritas utama. Fitur pendukung yang langsung menyempurnakan alur tersebut boleh diusulkan; jelaskan kaitannya dengan alur pengguna dan tandai sebagai usulan, bukan kebutuhan yang dikonfirmasi. Jangan tambahkan produk atau alur bisnis yang tidak terkait. Tulis satu tanggung jawab produk utama tepat satu kali; jangan duplikasi checkout/pembayaran sebagai fase terpisah bila alurnya sama.\n5. Untuk tiap fitur: deskripsi spesifik, tujuan yang bisa diamati, dan 2-8 kriteria selesai yang dapat diuji. Detail implementasi diuraikan pada subfitur; jangan mengisi kriteria fase dengan filler atau menyajikan usulan sebagai fakta dari pengguna. Jangan sebut opsi yang secara tegas dikecualikan brief, bahkan sebagai kriteria negatif.\n\nWAJIB gunakan field PERSIS: title, assumptions, stack, features (title, icon, description, tujuan, selesai_bila, priority). Format: {"title":"...","assumptions":[],"stack":[],"features":[{"title":"...","icon":"...","description":"...","tujuan":"...","selesai_bila":[],"priority":"high","requirement_ids":["R01"]}]}`,
+     `${enforcedBrief}\n${contractRule}\n${stackHint}${answersBlock}\n\nKamu adalah product manager senior. Buat PRD awal yang mendalam:\n${styleRule}${proOutlineDepth}\n1. Judul produk WAJIB nama brand yang diberikan pengguna jika ada. Bila belum ada, pilih nama singkat sesuai bahasa output. Jangan tempelkan deskripsi pada judul.\n2. Pisahkan fakta dari asumsi; jangan mengulang jawaban klarifikasi sebagai asumsi atau mengarang angka.\n3. Pilih stack sesuai kebutuhan; validasi biaya, kuota dan kapasitas sebelum launch. Setiap fase wajib requirement_ids dari kontrak.\n4. Daftar ${limits.features[0]} sampai ${limits.features[1]} fase. Pilih jumlah yang cukup untuk setiap workflow eksplisit; jangan paksa jumlah minimum bila hasilnya menggabungkan dua aktor atau alur yang tidak serumpun. Setiap kebutuhan eksplisit di brief harus terwakili sebagai prioritas utama. Fitur pendukung yang langsung menyempurnakan alur tersebut boleh diusulkan; jelaskan kaitannya dengan alur pengguna dan tandai sebagai usulan, bukan kebutuhan yang dikonfirmasi. Jangan tambahkan produk atau alur bisnis yang tidak terkait. Tulis satu tanggung jawab produk utama tepat satu kali; jangan duplikasi checkout/pembayaran sebagai fase terpisah bila alurnya sama.\n5. Untuk tiap fitur: deskripsi spesifik, tujuan yang bisa diamati, dan 2-8 kriteria selesai yang dapat diuji. Detail implementasi diuraikan pada subfitur; jangan mengisi kriteria fase dengan filler atau menyajikan usulan sebagai fakta dari pengguna. Jangan sebut opsi yang secara tegas dikecualikan brief, bahkan sebagai kriteria negatif.\n\nWAJIB gunakan field PERSIS: title, assumptions, stack, features (title, icon, description, tujuan, selesai_bila, priority). Format: {"title":"...","assumptions":[],"stack":[],"features":[{"title":"...","icon":"...","description":"...","tujuan":"...","selesai_bila":[],"priority":"high","requirement_ids":["R01"]}]}`,
     usage,
-    { stage: "outline", providers, preferNonStream: runtime.preferNonStream, validate: (draft) => { normalizePhaseOwnership(draft.features);
+    { stage: "outline", providers, preferNonStream: runtime.preferNonStream, deepReasoning: isPro, validate: (draft) => { normalizePhaseOwnership(draft.features);
       for (const feature of draft.features) {
         feature.selesai_bila = removeVagueCriteria(
           removeUnrequestedCriteria(feature.selesai_bila, { brief, confirmedAnswers: contextAnswers ?? [] }, 2),
@@ -1005,7 +1271,7 @@ export async function generatePlanStructure(
 
   // Setiap bagian menerima konteks produk yang sama. Dekomposisi Pro dibuat
   // per fase agar model murah dapat menyelesaikan satu domain dengan utuh.
-  let sharedContext = JSON.stringify({
+  const sharedContext = JSON.stringify({
     brief,
     confirmedAnswers: contextAnswers ?? [],
     product: brandTitle,
@@ -1054,13 +1320,18 @@ export async function generatePlanStructure(
     }
     return accepted;
   };
-  const batchSize = tier === "pro" ? 2 : 4;
+  // Focused 2-3 phase batches for Pro give each phase rich token room while
+  // up to 5 parallel batch workers finish all sub-features in a single wave.
+  const batchSize = isPro
+    ? Math.max(2, Math.min(3, Math.ceil(stage1Features.length / 5)))
+    : Math.max(4, Math.ceil(stage1Features.length / 2));
   const subfeatureGroups = Array.from({ length: Math.ceil(stage1Features.length / batchSize) }, (_, index) =>
     stage1Features.slice(index * batchSize, (index + 1) * batchSize),
   );
   let nextGroup = 0;
   const subfeatureResults: Array<z.infer<typeof stage2Schema>> = new Array(subfeatureGroups.length);
-  const subfeaturesPromise = Promise.all(Array.from({ length: Math.min(3, subfeatureGroups.length) }, async () => {
+  const subfeatureWorkers = Math.min(isPro ? 5 : 3, subfeatureGroups.length);
+  const subfeaturesPromise = Promise.all(Array.from({ length: subfeatureWorkers }, async () => {
     while (nextGroup < subfeatureGroups.length) {
       const groupIndex = nextGroup++;
       const group = subfeatureGroups[groupIndex];
@@ -1073,9 +1344,9 @@ export async function generatePlanStructure(
       try {
       subfeatureResults[groupIndex] = await callLlm(
         stage2Schema,
-        `Product context: ${sharedContext}\n\nGenerate sub-features ONLY for these phases: ${JSON.stringify(requested)}. Keep each feature title exactly unchanged. Assign requirement_ids to every subfeature using ONLY its phase-owned requirement_ids. Cover all owned requirements. Aim for each phase's subfeatureTarget (the tier minimum), adding more only when requested workflows and their relevant supporting capabilities cannot fit naturally. Respect phase ownership: a capability implemented under another phase may be referenced as a dependency here, but must not become a second sub-feature. A user-facing control can stand alone only if it has distinct product rules and acceptance criteria; do not split selection, validation, persistence, refresh, and layout of the same action into separate capabilities. The final phase reserves one slot for ${QA_COPY[handoff.language].subFeature}, which the server adds automatically. Do not emit that QA sub-feature or any separate testing/QA sub-feature. Every sub-feature must solve a distinct problem with a measurable goal and at least two testable acceptance criteria. Each criterion should identify a trigger, observable outcome, or meaningful failure case; "handled safely", "sent in a timely manner", and restatements of the title are insufficient. Preserve all explicit requirements and confirmed answers, but omit explicitly excluded options completely. Allow relevant supporting proposals within these phases, with an explicit link to a requested workflow. Avoid unrelated modules and count padding.\n${styleRule}\nReturn {"features":[{"title":"exact title","sub_features":[{"title":"...","tujuan":"...","selesai_bila":["...","..."],"requirement_ids":["R01"]}]}]}.`,
+        `Product context: ${sharedContext}\n\nGenerate sub-features ONLY for these phases: ${JSON.stringify(requested)}. Keep each feature title exactly unchanged. Assign requirement_ids to every subfeature using ONLY its phase-owned requirement_ids. Cover all owned requirements. Aim for each phase's subfeatureTarget (the tier minimum), adding more only when requested workflows and their relevant supporting capabilities cannot fit naturally. Respect phase ownership: a capability implemented under another phase may be referenced as a dependency here, but must not become a second sub-feature. A user-facing control can stand alone only if it has distinct product rules and acceptance criteria; do not split selection, validation, persistence, refresh, and layout of the same action into separate capabilities. The final phase reserves one slot for ${QA_COPY[handoff.language].subFeature}, which the server adds automatically. Do not emit that QA sub-feature or any separate testing/QA sub-feature. Every sub-feature must solve a distinct problem with a measurable goal and at least two testable acceptance criteria. Each criterion should identify a trigger, observable outcome, or meaningful failure case; "handled safely", "sent in a timely manner", and restatements of the title are insufficient. Preserve all explicit requirements and confirmed answers, but omit explicitly excluded options completely. Allow relevant supporting proposals within these phases, with an explicit link to a requested workflow. Avoid unrelated modules and count padding.${proSubfeatureDepth}\n${styleRule}\nReturn {"features":[{"title":"exact title","sub_features":[{"title":"...","tujuan":"...","selesai_bila":["...","..."],"requirement_ids":["R01"]}]}]}.`,
         usage,
-        { stage: "subfeatures", providers, preferNonStream: runtime.preferNonStream, validate: (draft) => {
+        { stage: "subfeatures", providers, preferNonStream: runtime.preferNonStream, deepReasoning: isPro, validate: (draft) => {
           const issues: string[] = [];
           if (draft.features.length !== group.length) issues.push(`Expected ${group.length} phases in this batch`);
           if (runtime.fastFree) return issues;
@@ -1134,7 +1405,7 @@ export async function generatePlanStructure(
         }
         const reservedQa = stage1Features.indexOf(feature) === stage1Features.length - 1;
         const target = limits.subFeatures[0] - (reservedQa ? 1 : 0);
-        for (let attempt = 0; matched.sub_features.length < target && attempt < 3; attempt++) {
+        for (let attempt = 0; matched.sub_features.length < target && attempt < 1; attempt++) {
           const missing = target - matched.sub_features.length;
           let extra: z.infer<typeof stage2Schema>;
           try {
@@ -1173,6 +1444,8 @@ export async function generatePlanStructure(
     }
   })).then(() => subfeatureResults.flatMap((result) => result.features));
 
+  // Complete sub-features first so Architecture, Database, and Requirements
+  // ground every table, flow, and endpoint against the exact accepted capabilities.
   const subfeatureDrafts = await subfeaturesPromise;
   const detailedContext = JSON.stringify({
     product: brandTitle,
@@ -1182,13 +1455,20 @@ export async function generatePlanStructure(
     assumptions: one.assumptions,
     stack: one.stack,
     qualityRules: "Preserve the brief first and allow relevant supporting proposals; do not introduce unrelated products or present unconfirmed durations, refund percentages, performance goals, providers, or implementation choices as user facts. Use configurable expiry and venue policy instead of numeric business defaults. Keep booking/payment state names consistent between flows and schema. The database section should be a concise PRD blueprint, not full SQL migrations. Include only tables justified by the canonical entities and grounded supporting relationships; do not pad table counts. List essential columns, keys, constraints and relationships once. Requirements must cover every canonical requirement ID with a [Rxx] prefix. Merge repetition without losing coverage.",
-    features: stage1Features.map(({ title, tujuan }) => ({ title, tujuan })),
+    features: stage1Features.map(({ title, description, tujuan, requirement_ids }) => ({
+      title,
+      description,
+      tujuan,
+      requirement_ids,
+    })),
     subfeatures: subfeatureDrafts.map((phase) => ({
       phase: phase.title,
-      capabilities: phase.sub_features.map(({ title }) => title),
+      capabilities: phase.sub_features.map(({ title, requirement_ids }) => ({
+        title,
+        requirement_ids,
+      })),
     })),
   });
-  sharedContext = detailedContext;
   const pruneScopeExtras = (draft: z.infer<typeof reqSchema>): void => {
     for (const flow of draft.user_flow) {
       flow.steps = removeUnrequestedCriteria(flow.steps, { brief, confirmedAnswers: contextAnswers ?? [] }, 2);
@@ -1203,9 +1483,9 @@ export async function generatePlanStructure(
   let [archDataRaw, dbDataRaw, reqDataRaw] = await Promise.all([
     callLlm(
       archSchema,
-      `Product context: ${sharedContext}\n\nKamu adalah solution architect. Buat architecture yang spesifik untuk kebutuhan produk ini.\n${styleRule} Jelaskan komponen utama, alur data end-to-end, keputusan arsitektur, trade-off yang relevan, error handling, auth, dan skalabilitas. Explain the handoff between real product components, not a generic catalog of technology or repeated paragraphs. For every brief requirement around concurrency, retries, callbacks, timezones, or authorization, explain the actual mechanism instead of a generic promise. When the confirmed lifecycle includes a timed hold, persist its owner and expiry; a row lock lasts only inside its transaction. Keep unspecified durations open and configurable. Cover webhook recovery only when the confirmed scope includes that integration. Mark vendors and integrations not specified by the user as assumptions. Narasi 2-3 paragraf yang masing-masing punya tanggung jawab berbeda. Return separate paragraphs:string[] and mermaid:string, no Markdown fences or JSON wrappers inside either field.\n\nFormat: {"paragraphs":["component responsibilities","end-to-end flows and recovery"],"mermaid":"flowchart TD\\n..."}`,
+      `Product context: ${detailedContext}\n\nKamu adalah solution architect. Buat architecture yang spesifik untuk kebutuhan produk ini.\n${styleRule}${proArchitectureDepth} Jelaskan komponen utama, alur data end-to-end, keputusan arsitektur, trade-off yang relevan, error handling, auth, dan skalabilitas. Explain the handoff between real product components, not a generic catalog of technology or repeated paragraphs. For every brief requirement around concurrency, retries, callbacks, timezones, or authorization, explain the actual mechanism instead of a generic promise. When the confirmed lifecycle includes a timed hold, persist its owner and expiry; a row lock lasts only inside its transaction. Keep unspecified durations open and configurable. Cover webhook recovery only when the confirmed scope includes that integration. Mark vendors and integrations not specified by the user as assumptions. Narasi ${isPro ? "4-5" : "2-3"} paragraf yang masing-masing punya tanggung jawab berbeda. Return separate paragraphs:string[] and mermaid:string, no Markdown fences or JSON wrappers inside either field.\n\nFormat: {"paragraphs":["component responsibilities","end-to-end flows and recovery"],"mermaid":"flowchart TD\\n..."}`,
       usage,
-      { stage: "architecture", providers, preferNonStream: runtime.preferNonStream, validate: (draft) => runtime.fastFree ? [] : [
+      { stage: "architecture", providers, preferNonStream: runtime.preferNonStream, deepReasoning: isPro, validate: (draft) => runtime.fastFree ? [] : [
         ...validateTechnicalClaims(draft.architecture),
         ...validateArchitectureDraft(draft.architecture, { brief: affirmativeScope, featureTitles }),
         ...validateContractText(draft.paragraphs, confirmedScope),
@@ -1222,9 +1502,9 @@ export async function generatePlanStructure(
     }),
     callLlm(
       dbSchema,
-      `Product context: ${sharedContext}\n\nKamu adalah database architect. Buat database schema yang sesuai seluruh kemampuan produk di context.\n${styleRule} Jelaskan tabel utama, kolom dan tipe, PK/FK/UNIQUE/INDEX yang diperlukan, serta keputusan penyimpanan yang tidak jelas dari brief sebagai asumsi. Show the data-level invariant behind each requested concurrency guarantee, callback idempotency, authorization boundary, and timezone rule; a generic claim is insufficient. For concurrent bookings, reject collisions with a database-enforced active-slot rule. Persist a hold owner and expiry only when the confirmed workflow actually includes expiring holds; otherwise confirm immediate bookings atomically without adding checkout states. With PostgreSQL and overlapping intervals, write an explicit EXCLUDE USING gist constraint on court/resource ID and tstzrange(start,end) WHERE status IN active booking states; alternatively describe an atomic conditional UPDATE of a canonical slot row that checks status and verifies one affected row. A plain lookup followed by insert is not safe. If the user gave no hold duration, make it configurable and do not invent a number. Only when the confirmed workflow includes payment callbacks, persist a UNIQUE provider_event_id or a durable atomic payment-state guard and describe recovery for that workflow. State how time is stored and displayed. Authorization invariants must explicitly assign role and resource ownership enforcement to a backend/API handler or RLS, using the declared user/resource keys; merely saying a role is checked does not define the trusted enforcement boundary. Keep schema names and state names consistent with flows. Identifikasi hot path. Return the ERD separately in mermaid, without fences. Keep every canonical core entity. Additional technical support tables (outbox, notification dispatch, event deduplication) are allowed ONLY as explicit implementation proposals with supporting:true, requirementIds from the contract, and parentEntities naming canonical entities actually linked in relationships. Do not rename core entities or omit a requested workflow to avoid a supporting table.\n\nFormat: {"invariants":["..."],"tables":[{"name":"canonical_entity","purpose":"...","fields":["id uuid PK"],"constraints":[],"relationships":[],"supporting":false,"requirementIds":["R01"],"parentEntities":[]}],"mermaid":"erDiagram\\n..."}`,
+      `Product context: ${detailedContext}\n\nKamu adalah database architect. Buat database schema yang sesuai seluruh kemampuan produk di context.\n${styleRule}${proDatabaseDepth} Jelaskan tabel utama, kolom dan tipe, PK/FK/UNIQUE/INDEX yang diperlukan, serta keputusan penyimpanan yang tidak jelas dari brief sebagai asumsi. Show the data-level invariant behind each requested concurrency guarantee, callback idempotency, authorization boundary, and timezone rule; a generic claim is insufficient. For concurrent bookings, reject collisions with a database-enforced active-slot rule. Persist a hold owner and expiry only when the confirmed workflow actually includes expiring holds; otherwise confirm immediate bookings atomically without adding checkout states. With PostgreSQL and overlapping intervals, write an explicit EXCLUDE USING gist constraint on court/resource ID and tstzrange(start,end) WHERE status IN active booking states; alternatively describe an atomic conditional UPDATE of a canonical slot row that checks status and verifies one affected row. A plain lookup followed by insert is not safe. If the user gave no hold duration, make it configurable and do not invent a number. Only when the confirmed workflow includes payment callbacks, persist a UNIQUE provider_event_id or a durable atomic payment-state guard and describe recovery for that workflow. State how time is stored and displayed. Authorization invariants must explicitly assign role and resource ownership enforcement to a backend/API handler or RLS, using the declared user/resource keys; merely saying a role is checked does not define the trusted enforcement boundary. Keep schema names and state names consistent with flows. Identifikasi hot path. Return the ERD separately in mermaid, without fences. Keep every canonical core entity. Additional technical support tables (outbox, notification dispatch, event deduplication) are allowed ONLY as explicit implementation proposals with supporting:true, requirementIds from the contract, and parentEntities naming canonical entities actually linked in relationships. Do not rename core entities or omit a requested workflow to avoid a supporting table.\n\nFormat: {"invariants":["..."],"tables":[{"name":"canonical_entity","purpose":"...","fields":["id uuid PK"],"constraints":[],"relationships":[],"supporting":false,"requirementIds":["R01"],"parentEntities":[]}],"mermaid":"erDiagram\\n..."}`,
       usage,
-      { stage: "database", providers, preferNonStream: runtime.preferNonStream, validate: (draft) => runtime.fastFree ? [] : [
+      { stage: "database", providers, preferNonStream: runtime.preferNonStream, deepReasoning: isPro, validate: (draft) => runtime.fastFree ? [] : [
         ...validateTechnicalClaims(draft.database_schema),
         ...validateDatabaseSchemaDraft(draft.database_schema, { brief: affirmativeScope, featureTitles, tables: draft.tables }),
         ...validateContractText(draft.invariants, confirmedScope),
@@ -1243,9 +1523,9 @@ export async function generatePlanStructure(
     }),
     callLlm(
       reqSchema,
-      `Product context: ${sharedContext}\n\nKamu adalah product manager. Buat user flow, requirements, dan tech stack yang konsisten dengan fitur dan subfitur final di atas.\n${styleRule}\n1. User flow: every flow needs requirementIds from the contract; cover ALL contract IDs across the flows. Cover every critical actor workflow with as many concise flows as needed; include registration, approval, reconciliation and recovery, termasuk error path yang relevan.\n2. Requirements: minimal 6 fungsional dan 4 non-fungsional yang spesifik dan dapat diuji. Each item must name a concrete actor, observable behavior, or measurable invariant. A functional item defines what the user or system does; a nonfunctional item must explain an enforceable mechanism or observable failure behavior. "Reliable", "accurate", "consistent", "timely", "secure", or "roles enforced" alone are not testable. Describe the actual check, record, retry, permission boundary, or failure response without inventing a numeric SLA. Relevant supporting capabilities are allowed when they directly improve a requested workflow; explain that relationship and mark them as supporting proposals rather than user-confirmed requirements. Do not add unrelated workflows or override explicit exclusions. Do not mention explicitly excluded features even in a negative or future-scope statement here; leave them out of flows and requirements entirely. For unspecified vendors, mark the choice as an assumption. Any duration, SLA, throughput, or performance target not supplied by the user must be clearly labeled proposed or assumed and require user confirmation; never present it as a fixed commitment.\n3. Tech stack: alasan singkat untuk tiap teknologi, sesuai stack yang dipilih. Do not present recommendations as user-confirmed choices.\n\nFormat: {"user_flow":[{"title":"...","requirementIds":["R01"],"steps":["..."]}],"requirements":{"fungsional":[],"non_fungsional":[]},"tech_stack":[{"name":"...","desc":"..."}]}`,
+      `Product context: ${detailedContext}\n\nKamu adalah product manager. Buat user flow, requirements, dan tech stack yang konsisten dengan fitur dan subfitur final di atas.\n${styleRule}${proRequirementsDepth}\n1. User flow: every flow needs requirementIds from the contract; cover ALL contract IDs across the flows. Cover every critical actor workflow with as many concise flows as needed; include registration, approval, reconciliation and recovery, termasuk error path yang relevan.\n2. Requirements: minimal 6 fungsional dan 4 non-fungsional yang spesifik dan dapat diuji. Each item must name a concrete actor, observable behavior, or measurable invariant. A functional item defines what the user or system does; a nonfunctional item must explain an enforceable mechanism or observable failure behavior. "Reliable", "accurate", "consistent", "timely", "secure", or "roles enforced" alone are not testable. Describe the actual check, record, retry, permission boundary, or failure response without inventing a numeric SLA. Relevant supporting capabilities are allowed when they directly improve a requested workflow; explain that relationship and mark them as supporting proposals rather than user-confirmed requirements. Do not add unrelated workflows or override explicit exclusions. Do not mention explicitly excluded features even in a negative or future-scope statement here; leave them out of flows and requirements entirely. For unspecified vendors, mark the choice as an assumption. Any duration, SLA, throughput, or performance target not supplied by the user must be clearly labeled proposed or assumed and require user confirmation; never present it as a fixed commitment.\n3. Tech stack: alasan singkat untuk tiap teknologi, sesuai stack yang dipilih. Do not present recommendations as user-confirmed choices.\n\nFormat: {"user_flow":[{"title":"...","requirementIds":["R01"],"steps":["..."]}],"requirements":{"fungsional":[],"non_fungsional":[]},"tech_stack":[{"name":"...","desc":"..."}]}`,
       usage,
-      { stage: "requirements", providers, preferNonStream: runtime.preferNonStream, validate: (draft) => {
+      { stage: "requirements", providers, preferNonStream: runtime.preferNonStream, deepReasoning: isPro, validate: (draft) => {
         pruneScopeExtras(draft);
         if (runtime.fastFree) return [];
         return [
@@ -1283,12 +1563,24 @@ export async function generatePlanStructure(
   if (!reqDataRaw) reqDataRaw = fallbackRequirements(productSpec, stage1Features, one.stack, handoff.language);
 
   const sections = { architecture: archDataRaw, database: dbDataRaw, requirements: reqDataRaw };
+  const reviewBudgetExceeded =
+    typeof runtime.startedAtMs === "number" &&
+    typeof runtime.skipReviewAfterMs === "number" &&
+    Date.now() - runtime.startedAtMs >= runtime.skipReviewAfterMs;
   let review: z.infer<typeof generationReviewSchema> | undefined;
-  if (archDataRaw && dbDataRaw && reqDataRaw && !runtime.fastFree) {
+  if (archDataRaw && dbDataRaw && reqDataRaw && !runtime.fastFree && !reviewBudgetExceeded) {
+    const reviewPromptSections = {
+      architecture: { paragraphs: archDataRaw.paragraphs, mermaid: archDataRaw.mermaid },
+      database: { invariants: dbDataRaw.invariants, tables: dbDataRaw.tables, mermaid: dbDataRaw.mermaid },
+      requirements: reqDataRaw,
+    };
+    const proReviewBudget = isPro
+      ? "\nPRO SURGICAL REVIEW BUDGET: Individual sections already passed schema, contract, and technical-claim validation. Return {\"corrections\":[]} unless a genuine cross-section entity, state, or policy contradiction remains; emit at most 4 targeted field-level corrections with 1-sentence reasons, never rewriting whole tables or unaffected paragraphs."
+      : "";
     try {
     review = await callLlm(generationReviewSchema,
-    `${generationReviewInstructions}\n${styleRule}\nBrief and confirmed answers: ${JSON.stringify({ brief, confirmedAnswers: contextAnswers ?? [] })}\nCanonical contract: ${JSON.stringify(productSpec)}\nDraft sections: ${JSON.stringify(sections)}`,
-    usage, { stage: "review", providers, validate: value => {
+    `${generationReviewInstructions}${proReviewBudget}\n${styleRule}\nBrief and confirmed answers: ${JSON.stringify({ brief, confirmedAnswers: contextAnswers ?? [] })}\nCanonical contract: ${JSON.stringify(productSpec)}\nDraft sections: ${JSON.stringify(reviewPromptSections)}`,
+    usage, { stage: "review", providers, preferNonStream: runtime.preferNonStream, deepReasoning: isPro, ...(runtime.skipReviewAfterMs ? { deadline: Date.now() + (isPro ? 145_000 : 95_000) } : {}), validate: value => {
       const rejectedCorrections = new Set<(typeof value.corrections)[number]>();
       const correctionIssues: string[] = [];
       const corrected = applyGenerationReview(sections, value, (correction, error) => {
@@ -1452,7 +1744,7 @@ export async function generateTasksForFeature(
     fastFree?: boolean;
   },
 ): Promise<{ tasks: Omit<GenerateTask, "ref">[]; usage: LlmUsage }> {
-  const styleRule = STYLE_RULE + "\n" + handoffInstructions(handoff) + "\n" + scopeGuidance() + "\n" + technicalGroundingRules;
+  const styleRule = styleRuleFor(handoff);
   const scopedSpec = context?.productSpec ? { ...context.productSpec, requirements: context.productSpec.requirements.filter(r => context.requirementIds?.includes(r.id)) } : undefined;
   const usage: LlmUsage = { tokensIn: 0, tokensOut: 0, models: [] };
   // Budget task per fitur berlaku per unit fitur/sub-fitur sesuai batas tier.
@@ -1477,7 +1769,7 @@ export async function generateTasksForFeature(
     stage3Schema,
     `Product context: ${JSON.stringify({ brief, productSpec: scopedSpec, requirementIds: context?.requirementIds, featureTitle, featureDescription: context?.featureDescription, featureGoal: context?.featureGoal, featureCriteria: context?.featureCriteria, subFeatures: targets, requirements: scopedSpec ? undefined : context?.requirements, stack: context?.stack })}\n${ideaBlock}\nKamu adalah tech lead senior. Buat task untuk fitur ini saja dengan pendekatan kritis:\n${styleRule}\n1. ${taskBudgetRule} Tiap task harus spesifik dan menelusur ke tujuan serta kriteria selesai subfitur yang bersangkutan.${reservedQa ? ` Four ${QA_COPY[handoff.language].subFeature} tasks are added by the server afterward; do not count them in this response.` : ""}\n2. Setiap sub-fitur harus mendapat minimal satu task yang relevan.\n3. Tiap judul task maksimal 60 karakter, diawali kata kerja, tanpa mengulang nama fitur.\n4. Sertakan validasi, error path, integrasi dan pengujian yang relevan, tanpa task generik yang hanya mengisi jumlah.\n5. Beri SETIAP task id unik berurutan: t1, t2, t3, dst.\n6. Dependency hanya merujuk task dalam daftar ini yang harus selesai lebih dulu, tanpa siklus. Task paralel memakai deps [].\n7. Urutan logis layer: frontend -> backend -> qa.\n8. Every task MUST include detail: {objective,requirementIds,deliverables,acceptanceCriteria,tests:[{scenario,action,expected}],prerequisiteRequirementIds}. Keep detail concise, at most 3 items per list. Every owned requirement needs implementation. Treat each canonical requirement.verification list as an exact checklist: for EACH listed scenario, include a tests entry with that exact scenario label, a concrete action and expected result in a task tagged with that requirement ID. Cover the checklist across multiple tasks when needed; failure tests do not replace success or concurrency tests. prerequisiteRequirementIds may ONLY contain dependsOn IDs declared for those requirements in the canonical contract; do not add out-of-scope requirements. Unknown numeric policies stay open. Write acceptanceCriteria using the confirmed duration or symbolic boundaries such as just before/after the configured cutoff, shorter/longer than the confirmed booking duration, or a configured valid/invalid value. Do not add sample durations or percentages to acceptanceCriteria. Only tests.action may use explicitly labelled fixture values; never promote fixture durations or computed example percentages into policy defaults.\n9. Setiap task wajib field: id, sub_feature (stable ID S01, S02, etc. from the supplied subfeature list; never invent or skip an ID), title, layer (frontend/backend/qa), phase, page (null atau path), deps (array id). JANGAN tulis field feature.\n\nFormat: {"tasks":[{"id":"t1","sub_feature":"S01","title":"...","layer":"frontend","phase":${featureIndex + 1},"page":null,"deps":[],"detail":{"objective":"observable product outcome","requirementIds":["R01"],"deliverables":["concrete implementation artifact"],"acceptanceCriteria":["observable behavior under a named trigger"],"tests":[{"scenario":"success","action":"specific user action or input","expected":"concrete observable result"}],"prerequisiteRequirementIds":[]}}]}`,
     usage,
-    { stage: "tasks", preferNonStream: context?.preferNonStream, validate: (draft) => {
+    { stage: "tasks", preferNonStream: context?.preferNonStream, deepReasoning: tier === "pro", validate: (draft) => {
       for (const task of draft.tasks) task.sub_feature = targetTitles.get(task.sub_feature) ?? task.sub_feature;
       return [...validateTaskTechnicalClaims(draft.tasks), ...validateTaskDraft(draft.tasks, subFeatures, tier, { reservedQa }), ...validateTaskDetails(draft.tasks, context?.productSpec, context?.requirementIds), ...validateContractText(draft.tasks.flatMap(task => [task.title, ...(task.detail ? [task.detail.objective, ...task.detail.acceptanceCriteria] : [])]), productEvidenceSource(brief, context?.productSpec))];
     } },

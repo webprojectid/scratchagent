@@ -15,7 +15,9 @@ const aliases: Record<string, string> = {
   userflow: 'user_flow', user_flow: 'user_flow', techstack: 'tech_stack', tech_stack: 'tech_stack',
   functional: 'fungsional', nonfunctional: 'non_fungsional', non_functional: 'non_fungsional',
   tablename: 'name', table_name: 'name', columns: 'fields', relations: 'relationships',
-  diagram: 'mermaid', requirementids: 'requirement_ids', requirement_ids: 'requirement_ids',
+  diagram: 'mermaid', mermaid_diagram: 'mermaid', mermaid_code: 'mermaid',
+  flowchart: 'mermaid', erd: 'mermaid', er_diagram: 'mermaid', erdiagram: 'mermaid',
+  requirementids: 'requirement_ids', requirement_ids: 'requirement_ids',
   parententities: 'parentEntities', parent_entities: 'parentEntities',
   dependencies: 'deps', depends_on: 'dependsOn',
   source_quote: 'sourceQuote', out_of_scope: 'outOfScope', release_checks: 'releaseChecks',
@@ -136,9 +138,9 @@ function normalizeEntityNames(value: unknown): unknown {
 }
 
 function normalizeDiscovery(value: RecordValue): RecordValue {
-  const audiences = textList(value.audiences ?? value.audience ?? value.users);
-  const outcomes = textList(value.outcomes ?? value.outcome ?? value.goals ?? value.results);
-  const decisions = objectList(value.decisions ?? value.decision, 'id').map((item, index) => {
+  const audiences = textList(value.audiences ?? value.audience ?? value.users).slice(0, 8);
+  const outcomes = textList(value.outcomes ?? value.outcome ?? value.goals ?? value.results).slice(0, 6);
+  const decisions = objectList(value.decisions ?? value.decision, 'id').slice(0, 20).map((item, index) => {
     if (!record(item)) return item;
     const status = String(item.status ?? 'open').toLowerCase();
     return {
@@ -148,10 +150,26 @@ function normalizeDiscovery(value: RecordValue): RecordValue {
       sourceQuote: String(item.sourceQuote ?? item.source_quote ?? item.quote ?? ''),
     };
   });
-  const entities = objectList(value.entities ?? value.entity, 'name').map(normalizeEntityNames);
-  const states = objectList(value.states ?? value.state, 'entity').map(item => record(item)
-    ? { ...item, values: normalizeIds(item.values ?? item.value ?? item.statuses) }
+  const entities = objectList(value.entities ?? value.entity, 'name').map(item => {
+    const normalized = normalizeEntityNames(item);
+    return record(normalized) && Array.isArray(normalized.fields)
+      ? { ...normalized, fields: normalized.fields.slice(0, 16) }
+      : normalized;
+  });
+  const states = objectList(value.states ?? value.state, 'entity').slice(0, 10).map(item => record(item)
+    ? { ...item, values: normalizeIds(item.values ?? item.value ?? item.statuses).slice(0, 12) }
     : item);
+  const outOfScope = Array.isArray(value.outOfScope) ? value.outOfScope.slice(0, 12) : value.outOfScope;
+  const metrics = Array.isArray(value.metrics) ? value.metrics.slice(0, 5) : value.metrics;
+  const risks = Array.isArray(value.risks) ? value.risks.slice(0, 8) : value.risks;
+  const rollout = record(value.rollout)
+    ? {
+        ...value.rollout,
+        ...(Array.isArray(value.rollout.stages) ? { stages: value.rollout.stages.slice(0, 5) } : {}),
+        ...(Array.isArray(value.rollout.releaseChecks) ? { releaseChecks: value.rollout.releaseChecks.slice(0, 8) } : {}),
+        ...(Array.isArray(value.rollout.rollback) ? { rollback: value.rollout.rollback.slice(0, 6) } : {}),
+      }
+    : value.rollout;
   return {
     ...value,
     audiences,
@@ -160,6 +178,10 @@ function normalizeDiscovery(value: RecordValue): RecordValue {
     decisions,
     entities,
     states,
+    ...(outOfScope !== undefined ? { outOfScope } : {}),
+    ...(metrics !== undefined ? { metrics } : {}),
+    ...(risks !== undefined ? { risks } : {}),
+    ...(rollout !== undefined ? { rollout } : {}),
   };
 }
 
@@ -238,6 +260,28 @@ export function normalizeGenerationOutput(stage: string, input: unknown, relaxed
       const text = value.architecture;
       value.paragraphs = text.replace(/```mermaid[\s\S]*?```/gi, '').trim().split(/\n\s*\n/).filter(Boolean);
       value.mermaid ??= text.match(/```mermaid\s*([\s\S]*?)```/i)?.[1];
+    }
+    if (!value.mermaid && Array.isArray(value.paragraphs)) {
+      const cleanedParagraphs: unknown[] = [];
+      for (const item of value.paragraphs) {
+        if (typeof item !== 'string') {
+          cleanedParagraphs.push(item);
+          continue;
+        }
+        const fenced = item.match(/```(?:mermaid)?\s*((?:flowchart|graph)[\s\S]*?)```/i);
+        if (fenced && !value.mermaid) {
+          value.mermaid = fenced[1].trim();
+          const rest = item.replace(fenced[0], '').trim();
+          if (rest) cleanedParagraphs.push(rest);
+          continue;
+        }
+        if (!value.mermaid && /^\s*(?:flowchart|graph)\s+(?:TD|TB|LR|RL|BT)\b/i.test(item)) {
+          value.mermaid = item.trim();
+          continue;
+        }
+        cleanedParagraphs.push(item);
+      }
+      if (value.mermaid && cleanedParagraphs.length > 0) value.paragraphs = cleanedParagraphs;
     }
   }
   if (stage === 'database') {

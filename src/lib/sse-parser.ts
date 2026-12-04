@@ -29,6 +29,8 @@ export interface ParsedLLMResponse {
     completion_tokens_details?: { reasoning_tokens?: number };
   };
   finishReason?: string;
+  /** Length of separate reasoning/thinking stream content when reported by the provider. */
+  reasoningLength?: number;
   mode: "streaming" | "json" | "unknown";
 }
 
@@ -45,6 +47,7 @@ export class LLMStreamInterruptedError extends Error {
 /** Options untuk parsing response */
 export interface ParseOptions {
   onToken?: (chunk: string) => void;           // Callback per token/stream chunk
+  onActivity?: () => void;                     // Callback on any raw SSE chunk received (resets idle timers)
   onError?: (error: Error) => void;            // Error handler
   logDebug?: boolean;                          // Enable debug logging
   preferStreaming?: boolean;                   // Force streaming mode (default: auto-detect)
@@ -77,6 +80,7 @@ async function parseStream(body: ReadableStream<Uint8Array>, options: ParseOptio
   const decoder = new TextDecoder();
   const reader = body.getReader();
   let content = "", buffer = "", finished = false;
+  let reasoningLength = 0;
   let finishReason: string | undefined;
   let usage: Partial<NonNullable<ParsedLLMResponse["usage"]>> = {};
   const consumeLine = (line: string) => {
@@ -84,12 +88,25 @@ async function parseStream(body: ReadableStream<Uint8Array>, options: ParseOptio
     if (trimmed === "[DONE]" || trimmed === "data: [DONE]") { finished = true; return; }
     const payload = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed.startsWith("{") ? trimmed : "";
     if (!payload) return;
-    let event: { choices?: { delta?: { content?: string }; message?: { content?: string }; finish_reason?: string | null }[]; usage?: typeof usage };
+    let event: {
+      choices?: {
+        delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+        message?: { content?: string; reasoning_content?: string; reasoning?: string };
+        finish_reason?: string | null;
+      }[];
+      usage?: typeof usage;
+    };
     try { event = JSON.parse(payload); }
     catch { if (options.logDebug) console.warn("[SSE Parser] Skipped malformed SSE event"); return; }
     const choice = event.choices?.[0];
     const token = choice?.delta?.content ?? choice?.message?.content;
     if (typeof token === "string") { content += token; options.onToken?.(token); }
+    const reasoningToken =
+      choice?.delta?.reasoning_content ??
+      choice?.delta?.reasoning ??
+      choice?.message?.reasoning_content ??
+      choice?.message?.reasoning;
+    if (typeof reasoningToken === "string") reasoningLength += reasoningToken.length;
     if (typeof choice?.finish_reason === "string") finishReason = choice.finish_reason;
     if (event.usage) usage = event.usage;
   };
@@ -101,13 +118,20 @@ async function parseStream(body: ReadableStream<Uint8Array>, options: ParseOptio
         if (buffer.trim()) consumeLine(buffer);
         break;
       }
+      options.onActivity?.();
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) { consumeLine(line); if (finished) break; }
     }
     if (finished) await reader.cancel();
-    return { content, ...(Object.keys(usage).length ? { usage } : {}), ...(finishReason ? { finishReason } : {}), mode: "streaming" };
+    return {
+      content,
+      ...(Object.keys(usage).length ? { usage } : {}),
+      ...(finishReason ? { finishReason } : {}),
+      ...(reasoningLength > 0 ? { reasoningLength } : {}),
+      mode: "streaming",
+    };
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       options.onError?.(new Error("The provider response timed out."));
@@ -133,6 +157,7 @@ async function parseJson(
     // Extract content from structure
     const choice = json.choices?.[0];
     let content = "";
+    let reasoningLength = 0;
     
     if (choice) {
       // Try different fields depending on response format
@@ -140,6 +165,13 @@ async function parseJson(
                 choice.message?.content ?? 
                 choice.delta?.content ?? 
                 "";
+      const reasoning =
+        choice.message?.reasoning_content ??
+        choice.message?.reasoning ??
+        choice.delta?.reasoning_content ??
+        choice.delta?.reasoning ??
+        "";
+      if (typeof reasoning === "string") reasoningLength = reasoning.length;
     }
     
     // Extract usage stats
@@ -154,6 +186,7 @@ async function parseJson(
       content,
       usage: usage as ParsedLLMResponse['usage'],
       ...(finishReason ? { finishReason } : {}),
+      ...(reasoningLength > 0 ? { reasoningLength } : {}),
       mode: "json"
     };
     

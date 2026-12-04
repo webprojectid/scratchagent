@@ -157,7 +157,8 @@ function BriefBlocks({ brief }: { brief: string }) {
   );
 }
 
-function buildSections(plan: Plan): Section[] {
+function buildSections(plan: Plan, expandAllSubs: boolean, onToggleExpandAll: () => void): Section[] {
+  const en = uiLocale() === "en-US";
   const sections: Section[] = [];
 
   sections.push({
@@ -233,29 +234,56 @@ function buildSections(plan: Plan): Section[] {
   });
 
   const faseMap = new Map<number, typeof plan.features>();
-  for (const f of plan.features) {
+  for (const [featureIndex, f] of plan.features.entries()) {
     const phases = f.subFeatures.flatMap((sf) => sf.tasks.map((t) => t.phase));
-    const minPhase = phases.length ? Math.min(...phases) : 1;
+    const minPhase = phases.length ? Math.min(...phases) : featureIndex + 1;
     if (!faseMap.has(minPhase)) faseMap.set(minPhase, []);
     faseMap.get(minPhase)!.push(f);
   }
+
+  const hasSubfeatureDetails = plan.features.some((f) =>
+    f.subFeatures.some((sf) => Boolean(sf.tujuan?.trim()) || (sf.selesaiBila?.length ?? 0) > 0),
+  );
 
   sections.push({
     id: "features",
     title: "Core Features",
     body: (
       <div className="space-y-6">
+        {hasSubfeatureDetails && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[.07] bg-white/[.015] px-3.5 py-2.5">
+            <p className="text-xs text-slate-400">
+              {en
+                ? "Inspect each sub-feature to view its requirement links, goal, and acceptance criteria."
+                : "Buka tiap sub-fitur untuk melihat keterkaitan requirement, tujuan, dan kriteria selesai."}
+            </p>
+            <button
+              type="button"
+              onClick={onToggleExpandAll}
+              className="min-h-[44px] rounded-lg border border-white/[.14] bg-white/[.03] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 hover:bg-white/[.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#74FA6A]/70"
+            >
+              {expandAllSubs
+                ? en
+                  ? "Collapse sub-features"
+                  : "Tutup semua sub-fitur"
+                : en
+                  ? "Expand all sub-features"
+                  : "Buka semua sub-fitur"}
+            </button>
+          </div>
+        )}
         {[...faseMap.keys()].sort((a, b) => a - b).map((fase) => (
           <div key={fase}>
-            <p className="font-mono text-[11px] font-semibold uppercase tracking-[.14em] text-[#74FA6A]/70">{ui("Fase")} {fase}
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[.14em] text-[#74FA6A]/80">
+              {ui("Fase")} {fase}
             </p>
-            <div className="mt-2.5 space-y-3">
+            <div className="mt-2.5 space-y-4">
               {faseMap.get(fase)!.map((f) => {
                 const taskCount = f.subFeatures.reduce((a, sf) => a + sf.tasks.length, 0);
                 return (
                   <div
                     key={f.slug}
-                    className="rounded-xl border border-white/[.06] bg-white/[.02] p-4 transition-colors hover:border-white/[.12]"
+                    className="rounded-xl border border-white/[.07] bg-white/[.02] p-4 transition-colors hover:border-white/[.13]"
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <PhaseIcon phase={f} size={18} className="shrink-0 text-[#A9B3AE]" />
@@ -263,29 +291,41 @@ function buildSections(plan: Plan): Section[] {
                       {f.priority && (
                         <span
                           className={cn(
-                            "rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide",
+                            "rounded-md border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide",
                             priorityBadge[f.priority]
                           )}
                         >
                           {f.priority}
                         </span>
                       )}
-                      <span className="ml-auto font-mono text-[10px] tabular-nums text-white/30">
-                        {taskCount} task
+                      {f.requirementIds && f.requirementIds.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {f.requirementIds.map((reqId) => (
+                            <span
+                              key={`${f.slug}-${reqId}`}
+                              className="rounded border border-white/[.1] bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                            >
+                              {reqId}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <span className="ml-auto font-mono text-[11px] tabular-nums text-slate-400">
+                        {f.subFeatures.length} {en ? "capabilities" : "sub-fitur"} · {taskCount} task
                       </span>
                     </div>
-                    <p className="mt-1.5 text-sm leading-relaxed text-slate-400">{f.description}</p>
+                    <p className="mt-2 text-sm leading-relaxed text-slate-300">{f.description}</p>
 
-                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
                       <div>
                         <Label>{ui("Tujuan")}</Label>
-                        <p className="mt-1.5 text-sm leading-relaxed text-slate-400">{f.tujuan}</p>
+                        <p className="mt-1.5 text-sm leading-relaxed text-slate-300">{f.tujuan}</p>
                       </div>
                       <div>
                         <Label>{ui("Selesai bila")}</Label>
-                        <ul className="mt-1.5 space-y-1">
+                        <ul className="mt-1.5 space-y-1.5">
                           {f.selesaiBila.map((x) => (
-                            <li key={x} className="flex gap-2 text-[13px] leading-relaxed text-slate-400">
+                            <li key={x} className="flex gap-2 text-[13px] leading-relaxed text-slate-300">
                               <svg
                                 className="mt-[3px] size-3.5 shrink-0 text-[#74FA6A]"
                                 viewBox="0 0 16 16"
@@ -300,7 +340,7 @@ function buildSections(plan: Plan): Section[] {
                                   strokeLinejoin="round"
                                 />
                               </svg>
-                              {x}
+                              <span className="min-w-0">{x}</span>
                             </li>
                           ))}
                         </ul>
@@ -308,20 +348,83 @@ function buildSections(plan: Plan): Section[] {
                     </div>
 
                     {f.subFeatures.length > 0 && (
-                      <div className="mt-3 border-t border-white/[.05] pt-3">
+                      <div className="mt-4 border-t border-white/[.06] pt-3.5">
                         <Label>{ui("Sub-fitur")}</Label>
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {f.subFeatures.map((sf) => (
-                            <span
-                              key={sf.title}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-white/[.07] bg-white/[.02] px-2 py-1 text-[12px] text-slate-300"
-                            >
-                              {sf.title}
-                              <span className="font-mono text-[9px] tabular-nums text-white/30">
-                                {sf.tasks.length}
-                              </span>
-                            </span>
-                          ))}
+                        <div className="mt-2 space-y-2">
+                          {f.subFeatures.map((sf, sfIndex) => {
+                            const hasDetail = Boolean(sf.tujuan?.trim()) || (sf.selesaiBila?.length ?? 0) > 0;
+                            if (!hasDetail) {
+                              return (
+                                <div
+                                  key={`${f.slug}-sf-${sfIndex}`}
+                                  className="flex min-h-[40px] flex-wrap items-center gap-2 rounded-lg border border-white/[.07] bg-white/[.015] px-3 py-2 text-[12.5px] text-slate-300"
+                                >
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    {String(sfIndex + 1).padStart(2, "0")}
+                                  </span>
+                                  <span className="min-w-0 font-medium text-slate-200">{sf.title}</span>
+                                  <span className="ml-auto font-mono text-[10px] tabular-nums text-slate-400">
+                                    {sf.tasks.length} task
+                                  </span>
+                                </div>
+                              );
+                            }
+                            return (
+                              <details
+                                key={`${f.slug}-sf-${sfIndex}-${expandAllSubs ? "open" : "closed"}`}
+                                open={expandAllSubs || undefined}
+                                className="group rounded-lg border border-white/[.07] bg-white/[.015] transition-colors open:border-white/[.14] open:bg-white/[.03]"
+                              >
+                                <summary className="flex min-h-[44px] cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-2 text-left text-[13px] select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#74FA6A]/70 [&::-webkit-details-marker]:hidden">
+                                  <span className="font-mono text-[10px] tabular-nums text-[#74FA6A]/80">
+                                    {String(sfIndex + 1).padStart(2, "0")}
+                                  </span>
+                                  <span className="min-w-0 font-medium text-slate-200">{sf.title}</span>
+                                  {sf.requirementIds && sf.requirementIds.length > 0 && (
+                                    <span className="flex flex-wrap gap-1">
+                                      {sf.requirementIds.map((reqId) => (
+                                        <span
+                                          key={`${sf.title}-${reqId}`}
+                                          className="rounded border border-white/[.09] bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+                                        >
+                                          {reqId}
+                                        </span>
+                                      ))}
+                                    </span>
+                                  )}
+                                  <span className="ml-auto flex items-center gap-2 font-mono text-[10px] tabular-nums text-slate-400">
+                                    {sf.selesaiBila && sf.selesaiBila.length > 0 && (
+                                      <span>
+                                        {sf.selesaiBila.length} {en ? "checks" : "kriteria"}
+                                      </span>
+                                    )}
+                                    <span>{sf.tasks.length} task</span>
+                                    <span aria-hidden className="text-xs text-slate-400 transition-transform group-open:rotate-90">
+                                      {"›"}
+                                    </span>
+                                  </span>
+                                </summary>
+                                <div className="space-y-2.5 border-t border-white/[.06] px-3.5 py-3 text-[12.5px] leading-relaxed text-slate-300">
+                                  {sf.tujuan && (
+                                    <p>
+                                      <span className="font-semibold text-slate-200">{ui("Tujuan")}: </span>
+                                      {sf.tujuan}
+                                    </p>
+                                  )}
+                                  {sf.selesaiBila && sf.selesaiBila.length > 0 && (
+                                    <ul className="space-y-1">
+                                      {sf.selesaiBila.map((criterion, cIndex) => (
+                                        <li key={cIndex} className="flex gap-2 text-slate-300">
+                                          <span aria-hidden className="mt-[7px] size-1 shrink-0 rounded-full bg-[#74FA6A]/70" />
+                                          <span className="min-w-0">{criterion}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                </div>
+                              </details>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -340,15 +443,29 @@ function buildSections(plan: Plan): Section[] {
       id: "userflow",
       title: "User Flow",
       body: (
-        <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           {plan.userFlow.map((flow, i) => (
-            <div key={i} className="rounded-xl border border-white/[.06] bg-white/[.02] p-4">
-              <p className="text-[14px] font-semibold text-white">{flow.title}</p>
+            <div key={i} className="min-w-0 rounded-xl border border-white/[.07] bg-white/[.02] p-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-[14px] font-semibold text-white">{flow.title}</p>
+                {flow.requirementIds && flow.requirementIds.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {flow.requirementIds.map((reqId) => (
+                      <span
+                        key={`${flow.title}-${reqId}`}
+                        className="rounded border border-white/[.1] bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                      >
+                        {reqId}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
               <ol className="mt-2.5 space-y-1.5">
                 {flow.steps.map((step, si) => (
-                  <li key={si} className="flex gap-2.5 text-[13px] leading-relaxed text-slate-400">
-                    <span className="font-mono text-[11px] tabular-nums text-[#74FA6A]/70">{si + 1}.</span>
-                    {step}
+                  <li key={si} className="flex gap-2.5 text-[13px] leading-relaxed text-slate-300">
+                    <span className="font-mono text-[11px] tabular-nums text-[#74FA6A]/80">{si + 1}.</span>
+                    <span className="min-w-0">{step}</span>
                   </li>
                 ))}
               </ol>
@@ -397,7 +514,8 @@ function buildSections(plan: Plan): Section[] {
 
 export function PrdView({ plan }: { plan: Plan }) {
   useUiLanguage();
-  const sections = buildSections(plan);
+  const [expandAllSubs, setExpandAllSubs] = useState(false);
+  const sections = buildSections(plan, expandAllSubs, () => setExpandAllSubs((prev) => !prev));
   const [active, setActive] = useState(sections[0]?.id ?? "");
   const suppressSpy = useRef(false);
   const suppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -533,7 +651,7 @@ export function PrdView({ plan }: { plan: Plan }) {
               <Stat label={ui("Fitur")} value={String(plan.features.length)} />
               <Stat label={ui("Sub-fitur")} value={String(stats.subTotal)} />
               <Stat label={ui("Task selesai")} value={`${stats.doneTotal}/${stats.taskTotal}`} />
-              <Stat label={ui("Fase")} value={String(new Set(plan.features.flatMap((f) => f.subFeatures.flatMap((sf) => sf.tasks.map((t) => t.phase)))).size || 1)} />
+              <Stat label={ui("Fase")} value={String(new Set(plan.features.flatMap((f) => f.subFeatures.flatMap((sf) => sf.tasks.map((t) => t.phase)))).size || plan.features.length || 1)} />
             </div>
 
             {stats.taskTotal > 0 && (

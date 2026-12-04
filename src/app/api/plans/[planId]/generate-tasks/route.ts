@@ -102,9 +102,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
         requirements: plan.requirements,
         stack: plan.stack,
         reservedQa,
-        preferNonStream: plan.tier !== "pro",
         fastFree: plan.tier !== "pro",
-      }), 120_000, "Task generation exceeded its time budget");
+      }), 210_000, "Task generation exceeded its time budget");
       } catch (error) {
         const failed = getFailedGenerationUsage(error);
         if (failed) {

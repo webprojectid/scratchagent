@@ -128,7 +128,8 @@ function isInterfaceQuantity(value: string, index: number, raw: string, amount: 
     return (/\b(?:toggle|toggles|toggling|configure|configures|configuring|mark|marks|marking)\s*$/i.test(before) && /^\s+(?:to|as|with)\b/i.test(after)) ||
       (/\b(?:increments?|decrements?|advances?|regresses?|navigation)\b/i.test(before) && /\b(?:date|calendar|schedule)\b/i.test(before) && /\bby\s*$/i.test(before)) || (/\b(?:copy|copies|replicate|replicates)\b.{0,70}\bfrom\s*$/i.test(before) &&
       /^\s+to\s+(?:selected\s+)?(?:weekdays|days)\b/i.test(after)) ||
-      (/\bon\s*$/i.test(before) && /^\s+(?:when|that|which|configured|marked|selected)\b/i.test(after) && /\b(?:studio|venue|room|calendar|booking|schedule)\b/i.test(sentence));
+      (/\bon\s*$/i.test(before) && /^\s+(?:when|that|which|configured|marked|selected)\b/i.test(after) && /\b(?:studio|venue|room|calendar|booking|schedule)\b/i.test(sentence)) ||
+      (/^(?:a|one)\s+day$/i.test(raw) && !/\b(?:within|after|before|in|for|under|over|every|per|takes?|lasts?|waits?|held|valid|retained|stored|kept)\s*$/i.test(before) && /^\s+(?:with|without|having|where|when)\b/i.test(after));
   }
   return amount === 200 && /^(?:percent|persen|%)$/i.test(unit) &&
     /\b(?:zoom|zooming|resize|resizing|resized)\b.{0,100}\b(?:to|at)\s*$/i.test(before) &&
@@ -152,9 +153,20 @@ function numericClaims(value: string): NumericClaim[] {
     if (isInterfaceQuantity(value, match.index, match[0], TIME_NUMBER_WORDS[match[1].toLowerCase()], match[2])) continue;
     const afterTime = value.slice(match.index + match[0].length);
     const beforeTime = value.slice(Math.max(0, match.index - 60), match.index);
+    // Singular article/one + plural English unit ("an hours row", "a days array") is an attributive table/field noun, never a duration.
+    if (/^(?:a|an|one)$/i.test(match[1]) && /^(?:seconds|minutes|hours|days|weeks|months|years)$/i.test(match[2])) continue;
+    // Schedule/table entity cardinality ("one hour window per court", "an hour entry") and DST offset physics ("transitions that add or remove an hour").
+    if (/^(?:a|an|one)$/i.test(match[1]) && /^hours?$/i.test(match[2])) {
+      if (/^\s+(?:rows?|records?|entries|entry|windows?|schedules?|rules?|ranges?|blocks?|tables?|columns?|fields?)\b/i.test(afterTime)) continue;
+      const bounds = sentenceBounds(value, match.index, match[0].length);
+      const sentence = value.slice(bounds.start, bounds.end);
+      if (/\b(?:adds?|removes?|shifts?|gains?|loses?)\s*$/i.test(beforeTime) && /\b(?:timezones?|offsets?|daylight\s+saving|dst|wall-clock|transitions?)\b/i.test(sentence)) continue;
+    }
     if (/^(?:a|one)$/i.test(match[1]) && /^day$/i.test(match[2]) && (
-      /^\s+(?:toggle|selector|picker|checkbox|column|cell|label)\b/i.test(afterTime) ||
-      /\b(?:select|selects|selected|choose|chooses|pick|picks|picked)\s*$/i.test(beforeTime)
+      /^\s+(?:toggle|selector|picker|checkbox|column|cell|label|boundary|boundaries|summary|roster|view|row|record|schedule|entry|resolves?|changes?)\b/i.test(afterTime) ||
+      /\b(?:select|selects|selected|choose|chooses|pick|picks|picked)\s*$/i.test(beforeTime) ||
+      /\b(?:exists?|exist|configured|defined|scheduled|recorded|computed|calculated|aggregated|returned|renders?|rendered|loads?|loaded|displays?|displayed|shown|queried|requested)\s+for\s*$/i.test(beforeTime) ||
+      /\b(?:hours|schedule|schedules|row|rows|slots|bookings|occupancy|revenue|summary|summaries|availability)\s+for\s*$/i.test(beforeTime)
     )) continue;
     // Distinguish ordinal noun phrases ("a second active booking") from time.
     if (/^second$/i.test(match[2])) {

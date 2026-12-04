@@ -54,7 +54,7 @@ export async function runGenerationSlice<T>(
   operation: () => Promise<T>,
   options: { concurrency?: number; budgetMs?: number } = {},
 ): Promise<{ done: true; value: T } | { done: false }> {
-  const state: Execution = { checkpoint, persist, started: 0, limit: Math.max(1, Math.min(3, options.concurrency ?? 1)), closed: false,
+  const state: Execution = { checkpoint, persist, started: 0, limit: Math.max(1, Math.min(6, options.concurrency ?? 1)), closed: false,
     deadline: Date.now() + (options.budgetMs ?? 250_000), writes: Promise.resolve(), pending: new Map(), active: new Map(), errors: [], accounted: new Set() };
   return execution.run(state, async () => {
     let value: T | undefined;

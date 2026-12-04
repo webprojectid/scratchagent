@@ -11,11 +11,17 @@ function sourceText(brief: string, answers: Array<{ question: string; answer: st
 
 function sourceSentences(brief: string, answers: Array<{ question: string; answer: string }> = []): string[] {
   const seen = new Set<string>();
-  const sentences = sourceText(brief, answers)
-    .split(/\n+|(?<=[.!?])\s+/u)
+  const rawLines = [
+    ...brief.split(/\n+|(?<=[.!?])\s+/u),
+    ...answers
+      .map((a) => clean(a.answer))
+      .filter((ans) => ans && !/^(?:no|nope|not now|later|tidak|nggak|enggak|bukan|nanti|belum)\b/i.test(ans)),
+  ];
+  const sentences = rawLines
     .map(clean)
-    .filter(sentence => sentence.length >= 12 && sentence.length <= 500)
-    .filter(sentence => {
+    .filter((sentence) => sentence.length >= 12 && sentence.length <= 500)
+    .filter((sentence) => !/^(?:do\s+not|don't|never|avoid|jangan|dilarang|tanpa)\b/i.test(sentence))
+    .filter((sentence) => {
       const key = sentence.toLowerCase();
       if (seen.has(key)) return false;
       seen.add(key);

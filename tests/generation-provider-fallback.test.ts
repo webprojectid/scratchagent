@@ -5,6 +5,8 @@ import * as productSpec from "../src/lib/product-spec";
 import * as taskSpec from "../src/lib/task-spec";
 import * as patches from "../src/lib/generation-patch";
 import * as outputContract from "../src/lib/generation-output";
+import * as generationFallback from "../src/lib/generation-fallback";
+import * as llmReasoning from "../src/lib/llm-reasoning";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -198,6 +200,8 @@ function fixture(tier: "free" | "pro", underfillFirstPhase = false, architecture
     "./task-spec": taskSpec,
     "./generation-patch": patches,
     "./generation-output": outputContract,
+    "./generation-fallback": generationFallback,
+    "./llm-reasoning": llmReasoning,
     "./generation-checkpoint": checkpoints,
     "./generation-contract": contracts,
     "./provider-network": { publicProviderFetch: async (_url: string, init: RequestInit) => {

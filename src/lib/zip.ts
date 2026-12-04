@@ -23,9 +23,9 @@ export function renderPrdMd(plan: Plan): string {
 
   md += `\n## 3. Core Features\n`;
   const faseMap = new Map<number, typeof plan.features>();
-  for (const f of plan.features) {
+  for (const [featureIndex, f] of plan.features.entries()) {
     const phases = f.subFeatures.flatMap((sf) => sf.tasks.map((t) => t.phase));
-    const minPhase = phases.length ? Math.min(...phases) : 1;
+    const minPhase = phases.length ? Math.min(...phases) : featureIndex + 1;
     if (!faseMap.has(minPhase)) faseMap.set(minPhase, []);
     faseMap.get(minPhase)!.push(f);
   }

@@ -42,30 +42,40 @@ async function generateAllTasks(planId: string, userId: string, authHeaders: Rec
         break;
       }
 
-      // Ambil 8 fitur per batch: free tier maksimal 8 fitur, jadi umumnya satu
-      // gelombang kelar semua (tidak ada nunggu gelombang kedua).
+      // Ambil hingga 8 fitur per gelombang, namun eksekusi bertahap (maks 2
+      // paralel sekaligus) agar router/model tidak kelebihan beban & timeout
+      // saat user sudah membaca PRD. Fase tersisa dilanjutkan polling berikutnya.
       const batchIdx = pendingIdx.slice(0, 8);
+      const TASK_CONCURRENCY = 2;
+      const BATCH_BUDGET_MS = 220_000;
+      const batchStartedAt = Date.now();
+      let cursor = 0;
       let rateLimited = false;
+      const workerCount = Math.min(TASK_CONCURRENCY, batchIdx.length);
       await Promise.all(
-        batchIdx.map(async (featureIndex) => {
-          try {
-            // URL absolut dari request asli — di Vercel gak bisa pake localhost
-            // (self-loop gagal), dan PORT env gak selalu diset di serverless.
-            const base = origin;
-            const legacyQuery = legacyUserId ? `?userId=${encodeURIComponent(legacyUserId)}` : "";
-            const res = await fetch(`${base}/api/plans/${planId}/generate-tasks${legacyQuery}`, {
-              method: "POST",
-              headers: authHeaders,
-              body: JSON.stringify({ featureIndex }),
-              signal: AbortSignal.timeout(265_000),
-            });
-            const data = await res.json().catch(() => null);
-            if (res.status === 429) rateLimited = true;
-            if (data?.error) {
-              console.warn(`[generate-all] F${featureIndex + 1} error:`, data.error);
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < batchIdx.length) {
+            if (rateLimited || Date.now() - batchStartedAt >= BATCH_BUDGET_MS) break;
+            const featureIndex = batchIdx[cursor++];
+            try {
+              // URL absolut dari request asli — di Vercel gak bisa pake localhost
+              // (self-loop gagal), dan PORT env gak selalu diset di serverless.
+              const base = origin;
+              const legacyQuery = legacyUserId ? `?userId=${encodeURIComponent(legacyUserId)}` : "";
+              const res = await fetch(`${base}/api/plans/${planId}/generate-tasks${legacyQuery}`, {
+                method: "POST",
+                headers: authHeaders,
+                body: JSON.stringify({ featureIndex }),
+                signal: AbortSignal.timeout(240_000),
+              });
+              const data = await res.json().catch(() => null);
+              if (res.status === 429) rateLimited = true;
+              if (data?.error) {
+                console.warn(`[generate-all] F${featureIndex + 1} error:`, data.error);
+              }
+            } catch (err) {
+              console.warn(`[generate-all] F${featureIndex + 1} failed:`, err instanceof Error ? err.message : err);
             }
-          } catch (err) {
-            console.warn(`[generate-all] F${featureIndex + 1} failed:`, err instanceof Error ? err.message : err);
           }
         }),
       );
