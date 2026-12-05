@@ -6,6 +6,7 @@ import { useReducedMotion } from "motion/react";
 import { SplineSceneBasic } from "@/components/ui/demo";
 import { useLang } from "@/lib/lang";
 import { BrandMark } from "@/components/brand-mark";
+import { API_KEY_STORE_URL } from "@/components/header-nav";
 import s from "./closing-footer.module.css";
 
 export function ClosingFooter({ createHref }: { createHref: string }) {
@@ -89,6 +90,14 @@ export function ClosingFooter({ createHref }: { createHref: string }) {
                 <Link href="/project/demo" className={s.secondary}>
                   {en ? "Open sample plan" : "Buka contoh plan"}
                 </Link>
+                <a
+                  href={API_KEY_STORE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={s.secondary}
+                >
+                  API Key
+                </a>
               </div>
             </div>
             <div
@@ -137,6 +146,9 @@ export function ClosingFooter({ createHref }: { createHref: string }) {
             </Link>
             <Link href="/solutions">{en ? "Solutions" : "Solusi"}</Link>
             <Link href="/pricing">{en ? "Pricing" : "Harga"}</Link>
+            <a href={API_KEY_STORE_URL} target="_blank" rel="noopener noreferrer">
+              API Key
+            </a>
           </nav>
           <nav aria-label={en ? "Resource links" : "Link panduan"}>
             <h3>{en ? "Resources" : "Panduan"}</h3>

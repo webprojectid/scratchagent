@@ -31,11 +31,23 @@ export function HeaderNav({
 
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-[12px] text-white/60">
-      {links.map((key) => (
-        <Link key={key} href={`/${key}`} className="transition-colors hover:text-[#74FA6A]">
-          {t("nav", key, lang)}
-        </Link>
-      ))}
+      {links.map((key) =>
+        key === "apiKey" ? (
+          <a
+            key={key}
+            href={API_KEY_STORE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="transition-colors hover:text-[#74FA6A]"
+          >
+            {t("nav", key, lang)}
+          </a>
+        ) : (
+          <Link key={key} href={`/${key}`} className="transition-colors hover:text-[#74FA6A]">
+            {t("nav", key, lang)}
+          </Link>
+        ),
+      )}
       {loggedIn && <UserNav />}
       <LanguageToggle />
       <Link

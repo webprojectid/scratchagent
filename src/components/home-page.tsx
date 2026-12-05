@@ -3,6 +3,7 @@ import { uiText as ui, useUiLanguage, uiLocale } from "@/lib/ui-text";
 
 import Link from "next/link";
 import { LandingNavbar } from "@/components/landing-navbar";
+import { API_KEY_STORE_URL } from "@/components/header-nav";
 import { animate, AnimatePresence, motion, useMotionValue, useSpring } from "motion/react";
 import { ArrowUpDown, ArrowUpRight, Bike, BookOpen, ChevronLeft, Clock, CreditCard, Delete, Footprints, KeyRound, Lock, MoreHorizontal, PenLine, Play, QrCode, Rocket, Sparkles, Star, User, Users, Wind, X, Zap } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
@@ -92,6 +93,7 @@ export default function Home() {
            <div className="landing-hero-actions mt-6 flex flex-wrap items-center justify-center gap-3">
                <Magnetic><Link href={loggedIn ? "/new" : "/login"} className="rv2-button bg-[#74FA6A] text-black hover:bg-[#A8FF9B] group">{hc.heroStart} <span className="grid size-6 place-items-center rounded-full bg-black/10 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5"><ArrowUpRight size={12} /></span></Link></Magnetic>
              <Link href="/project/demo" prefetch={true} className="rv2-button light"><Play size={13} fill="currentColor" /> {hc.heroDemo}</Link>
+             <a href={API_KEY_STORE_URL} target="_blank" rel="noopener noreferrer" className="rv2-button light"><KeyRound size={13} aria-hidden="true" /> API Key</a>
            </div>
         </motion.div>
       </section>

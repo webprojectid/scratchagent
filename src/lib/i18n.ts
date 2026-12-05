@@ -13,6 +13,7 @@ export const dict = {
     pricing: { id: "Harga", en: "Pricing" },
     solutions: { id: "Solusi", en: "Solutions" },
     docs: { id: "Dokumentasi", en: "Docs" }, // "Docs" tetap Inggris (tech term)
+    apiKey: { id: "API Key", en: "API Key" },
     profile: { id: "Profil", en: "Profile" },
     login: { id: "Masuk", en: "Login" }, // "Login" tetap Inggris
   },
