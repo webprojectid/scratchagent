@@ -23,7 +23,7 @@ function scheduler(fail: boolean | Error = false, ownsLease = true, registration
     "./generate": { generatePlanStructure: async () => {
       if (split && fail) await checkpoints.checkpointedSection('outline', 'outline', undefined, async () => 'saved');
       if (fail) throw fail instanceof Error ? fail : new Error("Fixture failure");
-      if (split) for (const section of ["outline", "requirements"]) await checkpoints.checkpointedSection(section, section, undefined, async () => section);
+      if (split) for (const section of ["outline", "requirements", "architecture", "database", "flows", "risks", "review"]) await checkpoints.checkpointedSection(section, section, undefined, async () => section);
       return { title: "Fixture", stack: [], features: [], usage: { tokensIn: 2, tokensOut: 3 } };
     } },
     "./storage": { getPlan: async () => ({ status: "generating", features: [], createdAt: "2026-01-01T00:00:00.000Z" }), savePlan: record("save"), deletePlan: record("delete"), updatePlanTitle: record("title") },

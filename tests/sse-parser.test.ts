@@ -60,3 +60,12 @@ test("usage preserves cache and reasoning counters separately", async () => {
     assert.deepEqual(parsed.usage, usage);
   }
 });
+
+test("multipart completion accepts only visible text in JSON and SSE", async () => {
+  const content = [{type:"text", text:"{"}, {type:"reasoning", text:"skip"}, {type:"output_text", text:"}"}];
+  for (const stream of [false, true]) {
+    const json = JSON.stringify({choices:[{[stream ? "delta" : "message"]:{content}}]});
+    const parsed = await parseLLMResponse(response([stream ? "data: " + json + "\n\ndata: [DONE]\n\n" : json], stream ? "text/event-stream" : "application/json"));
+    assert.equal(parsed.content, "{}");
+  }
+});

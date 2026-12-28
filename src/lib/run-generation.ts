@@ -81,7 +81,7 @@ export async function scheduleGeneration(job: GenerationJob, tryNo = 1): Promise
             fastFree: job.tier !== "pro",
             startedAtMs,
             skipReviewAfterMs: job.tier === "pro" ? 240_000 : 140_000,
-          }), { concurrency: 6 });
+          }), { concurrency: 6, chainReserveMs: job.tier === "pro" ? 165_000 : 120_000 });
         if (!slice.done) {
           if (Object.keys(checkpoint.entries).length > completedBefore) {
             await withGenerationLease(job.planId, "structure", lease, async () => {

@@ -599,9 +599,10 @@ test("reasoning starvation on finish_reason=length retries with bumped max_token
   assert.ok(plan.usage.requests?.some((r) => r.validationIssues?.some((i) => /Reasoning tokens consumed/i.test(i))));
 });
 
-test("generate-all bounds concurrent task calls to 2 while preserving phase order", async () => {
+for (const [tier, workers] of [["free", 3], ["pro", 4]] as const) {
+test(`generate-all bounds concurrent task calls for ${tier} while preserving phase order`, async () => {
   const plan = {
-    id: "fixture-conc",
+    id: "fixture-conc", tier,
     userId: "owner",
     status: "generating",
     features: Array.from({ length: 6 }, () => ({ subFeatures: [{ tasks: [] as unknown[] }] })),
@@ -649,9 +650,11 @@ test("generate-all bounds concurrent task calls to 2 while preserving phase orde
   assert.ok(background);
   await background();
   assert.deepEqual(startedOrder, [0, 1, 2, 3, 4, 5]);
-  assert.equal(peakInFlight, 2, "At most 2 task generation requests run simultaneously");
+  assert.equal(peakInFlight, workers, "Task workers match the tier limit");
   assert.equal(plan.status, "ready", "generate-all finalizes plan automatically once all phases receive tasks");
 });
+
+}
 
 test("Pro packs sub-features into focused batches before architecture grounding and skips optional review when structure time budget is exceeded", async () => {
   const proCount = limits.structureLimits("pro").features[0];

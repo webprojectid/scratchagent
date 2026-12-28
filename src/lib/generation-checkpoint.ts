@@ -18,6 +18,7 @@ interface Execution {
   persist: (checkpoint: GenerationCheckpoint) => Promise<void>;
   started: number;
   limit: number;
+  chainReserveMs?: number;
   closed: boolean;
   deadline: number;
   writes: Promise<void>;
@@ -52,9 +53,9 @@ export async function runGenerationSlice<T>(
   checkpoint: GenerationCheckpoint,
   persist: Execution["persist"],
   operation: () => Promise<T>,
-  options: { concurrency?: number; budgetMs?: number } = {},
+  options: { concurrency?: number; budgetMs?: number; chainReserveMs?: number } = {},
 ): Promise<{ done: true; value: T } | { done: false }> {
-  const state: Execution = { checkpoint, persist, started: 0, limit: Math.max(1, Math.min(6, options.concurrency ?? 1)), closed: false,
+  const state: Execution = { checkpoint, persist, chainReserveMs: options.chainReserveMs, started: 0, limit: Math.max(1, Math.min(6, options.concurrency ?? 1)), closed: false,
     deadline: Date.now() + (options.budgetMs ?? 250_000), writes: Promise.resolve(), pending: new Map(), active: new Map(), errors: [], accounted: new Set() };
   return execution.run(state, async () => {
     let value: T | undefined;
@@ -89,7 +90,7 @@ export async function checkpointedSection<T>(
   if (cached) { account(cached.usage); return structuredClone(cached.value) as T; }
   const pending = state.pending.get(key);
   if (pending) return pending as Promise<T>;
-  if (state.closed || state.started >= state.limit || Date.now() >= state.deadline) throw new GenerationPaused();
+  if (state.closed || state.started >= state.limit || Date.now() + (state.started ? state.chainReserveMs ?? 0 : 0) >= state.deadline) throw new GenerationPaused();
   state.started++;
   state.active.set(key, stage);
   const work = (async () => {
@@ -99,7 +100,8 @@ export async function checkpointedSection<T>(
       state.checkpoint.activeStage = state.active.values().next().value ?? state.failedStage;
       await persist(state);
       const value = await operation(sectionUsage);
-      state.closed = true;
+      // Allow the next dependent step only with enough time left to finish it.
+      if (!state.chainReserveMs || state.deadline - Date.now() < state.chainReserveMs) state.closed = true;
       state.checkpoint.entries[key] = { value: structuredClone(value), usage: structuredClone(sectionUsage), stage };
       if (state.checkpoint.failedUsage) delete state.checkpoint.failedUsage[key];
       state.active.delete(key);

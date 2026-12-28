@@ -19,6 +19,17 @@
  */
 
 /** Interface untuk parsed LLM response data */
+function completionText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map(part => {
+    if (typeof part === "string") return part;
+    if (part && (!part.type || part.type === "text" || part.type === "output_text")
+      && typeof part.text === "string") return part.text;
+    return "";
+  }).join("");
+}
+
 export interface ParsedLLMResponse {
   content: string;
   usage?: {
@@ -99,8 +110,8 @@ async function parseStream(body: ReadableStream<Uint8Array>, options: ParseOptio
     try { event = JSON.parse(payload); }
     catch { if (options.logDebug) console.warn("[SSE Parser] Skipped malformed SSE event"); return; }
     const choice = event.choices?.[0];
-    const token = choice?.delta?.content ?? choice?.message?.content;
-    if (typeof token === "string") { content += token; options.onToken?.(token); }
+    const token = completionText(choice?.delta?.content ?? choice?.message?.content);
+    if (token) { content += token; options.onToken?.(token); }
     const reasoningToken =
       choice?.delta?.reasoning_content ??
       choice?.delta?.reasoning ??
@@ -161,10 +172,7 @@ async function parseJson(
     
     if (choice) {
       // Try different fields depending on response format
-      content = choice.content ?? 
-                choice.message?.content ?? 
-                choice.delta?.content ?? 
-                "";
+      content = completionText(choice.content ?? choice.message?.content ?? choice.delta?.content);
       const reasoning =
         choice.message?.reasoning_content ??
         choice.message?.reasoning ??

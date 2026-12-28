@@ -42,13 +42,12 @@ async function generateAllTasks(planId: string, userId: string, authHeaders: Rec
         break;
       }
 
-      // Ambil hingga 8 fitur per gelombang, namun eksekusi bertahap (maks 2
-      // paralel sekaligus) agar router/model tidak kelebihan beban & timeout
-      // saat user sudah membaca PRD. Fase tersisa dilanjutkan polling berikutnya.
+      // Leave time for the last worker to save before the 300s route limit.
       const batchIdx = pendingIdx.slice(0, 8);
-      const TASK_CONCURRENCY = 2;
-      const BATCH_BUDGET_MS = 220_000;
+      const TASK_CONCURRENCY = plan.tier === "pro" ? 4 : 3;
+      const phaseBudget = plan.tier === "pro" ? 90_000 : 55_000;
       const batchStartedAt = Date.now();
+      const BATCH_BUDGET_MS = 270_000 - phaseBudget - 15_000;
       let cursor = 0;
       let rateLimited = false;
       const workerCount = Math.min(TASK_CONCURRENCY, batchIdx.length);
@@ -66,7 +65,7 @@ async function generateAllTasks(planId: string, userId: string, authHeaders: Rec
                 method: "POST",
                 headers: authHeaders,
                 body: JSON.stringify({ featureIndex }),
-                signal: AbortSignal.timeout(240_000),
+                signal: AbortSignal.timeout(phaseBudget + 15_000),
               });
               const data = await res.json().catch(() => null);
               if (res.status === 429) rateLimited = true;

@@ -166,3 +166,19 @@ test("extra parallel capacity never starts a dependent chain after the wave comp
   assert.equal(result.done, false);
   assert.deepEqual(calls, ['discovery']);
 });
+
+test("chained generation reuses spare time without exceeding the slice call limit", async () => {
+  for (const reserve of [100, 20000]) {
+    const checkpoint = emptyGenerationCheckpoint();
+    const calls: string[] = [];
+    const run = () => runGenerationSlice(checkpoint, async () => {}, async () => {
+      for (const stage of ["discovery", "outline", "subfeatures"]) {
+        await checkpointedSection(stage, stage, undefined, async () => calls.push(stage));
+      }
+    }, {concurrency: 2, budgetMs: 10000, chainReserveMs: reserve});
+    assert.equal((await run()).done, false);
+    assert.equal(calls.length, reserve === 100 ? 2 : 1);
+    await run();
+    assert.deepEqual(calls.slice(0, 2), ["discovery", "outline"]);
+  }
+});

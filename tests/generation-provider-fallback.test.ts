@@ -86,7 +86,7 @@ function stageOf(systemPrompt: string): Stage {
   return "requirements";
 }
 
-function fixture(tier: "free" | "pro", underfillFirstPhase = false, architecture = architectureFixture, invalidTypes = false, invalidReviewPaths = false, transform?: (response: unknown, call: Call) => unknown, interruptFirstStream = false, finishLengthFirst = false) {
+function fixture(tier: "free" | "pro", underfillFirstPhase = false, architecture = architectureFixture, invalidTypes = false, invalidReviewPaths = false, transform?: (response: unknown, call: Call) => unknown, interruptFirstStream = false, finishLengthFirst = false, reject?: (body: Record<string, unknown>) => Response | undefined) {
   const calls: Call[] = [];
   let interrupted = false;
   let lengthReported = false;
@@ -173,11 +173,10 @@ function fixture(tier: "free" | "pro", underfillFirstPhase = false, architecture
         const fullCount = Math.max(subTitles.length, limits.structureLimits(tier).tasks[0] - 4);
         const count = call.model === "mistral" && tier === "free" ? fullCount - 1 : fullCount;
         return { tasks: Array.from({ length: count }, (_, index) => ({
-          id: `t${index + 1}`,
+          ...(tier === "pro" ? { id: `t${index + 1}`, phase: featureCount } : {}),
           sub_feature: context.subFeatures[index % subTitles.length].id ?? subTitles[index % subTitles.length],
           title: call.model === "mistral" ? "Buat fitur" : `Bangun validasi langkah ${index + 1} untuk akun pengguna`,
           layer: "backend",
-          phase: featureCount,
           page: null,
           deps: index === 0 ? [] : [`t${index}`],
         })) };
@@ -206,6 +205,8 @@ function fixture(tier: "free" | "pro", underfillFirstPhase = false, architecture
     "./generation-contract": contracts,
     "./provider-network": { publicProviderFetch: async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as { model: string; messages: { content: string }[]; stream?: boolean };
+      const rejected = reject?.(body);
+      if (rejected) return rejected;
       const call = { model: body.model, stage: stageOf(body.messages[0].content), userPrompt: body.messages[1].content, stream: body.stream !== false };
       calls.push(call);
       const response = responseFor(call);
@@ -380,6 +381,7 @@ for (const tier of ["free", "pro"] as const) {
       brief, finalFeature.title, subTitles, run.featureCount - 1, tier, run.featureCount,
       null, { language: "id" }, { reservedQa: true, subFeatures: finalFeature.subFeatures },
     );
+    assert.ok(generated.tasks.every((task, i) => task.phase === run.featureCount && task.id === `t${i + 1}`));
     assert.equal(generated.tasks.length, Math.max(subTitles.length, limits.structureLimits(tier).tasks[0] - 4));
     assert.deepEqual(quality.validateTaskDraft(generated.tasks, subTitles, tier, { reservedQa: true }), []);
     const taskCalls = run.calls.filter((call) => call.stage === "tasks");
@@ -448,3 +450,19 @@ for (const tier of ["free", "pro"] as const) {
     assert.equal(run.calls.filter(call => call.stage === "database").length, 1);
   });
 }
+
+test("explicit parameter errors negotiate once and retain a bounded output limit", async () => {
+  const rejected: string[] = [];
+  let accepted = 0;
+  const run = fixture("free", false, architectureFixture, false, false, undefined, false, false, body => {
+    if ("max_tokens" in body || "temperature" in body) {
+      rejected.push(String(body.model));
+      return new Response("max_tokens" in body ? "Unsupported max_tokens, use max_completion_tokens" : "temperature unsupported", {status: 400});
+    }
+    if (Number(body.max_completion_tokens) > 0) accepted++;
+    return undefined;
+  });
+  await run.generate.generatePlanStructure("Kelola akun dan ruang kerja.", { mode: "auto" }, [], "free");
+  assert.ok(accepted > 1);
+  assert.deepEqual(rejected.sort(), ["gemini", "gemini", "mistral", "mistral"]);
+});
