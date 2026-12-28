@@ -66,6 +66,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ plan
   return NextResponse.json({
     planId,
     generationFailure,
+    tasksPaused: plan.status === "generating" && plan.generationMetrics?.some(metric => {
+      const match = /^task-pause-(\d+)$/.exec(metric.stage);
+      const phase = match && plan.features[Number(match[1])];
+      return phase && !phase.subFeatures.some(sub => sub.tasks.length);
+    }),
     generationProgress: generationWork ? {
       activeStage: generationWork.checkpoint.activeStage ?? null,
       completedSections,

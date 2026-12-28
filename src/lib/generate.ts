@@ -293,6 +293,19 @@ class LLMOutputTruncatedError extends Error {
     this.name = "LLMOutputTruncatedError";
   }
 }
+// Never cache a substitute as successful model work. The scheduler owns
+// retries and refunds when a required section cannot be generated.
+class RequiredSectionFailed extends Error {
+  constructor(failure: unknown) {
+    super("AI section unavailable");
+    this.name = failure instanceof Error && /HTTP (?:401|403|404|530)\b/.test(failure.message) ? "ProviderConfigurationError" : "RequiredSectionFailed";
+  }
+}
+
+function propagateSectionFailure(error: unknown) {
+  if (error instanceof GenerationPaused || error instanceof RequiredSectionFailed || error instanceof GenerationOutputRejected) throw error;
+}
+
 const rejectedDrafts = new WeakMap<object, string>();
 const failedGenerationUsage = new WeakMap<object, LlmUsage>();
 /** A model that returned an empty/stalled stream is faster to call non-stream next time. */
@@ -392,7 +405,7 @@ async function attemptOnce<T>(
   let metric: GenerationRequestMetric = { id: crypto.randomUUID(), stage, model, startedAt: new Date(start).toISOString(), durationMs: 0, status: "failed", httpStatus: null, requestId: null, repair: cycle > 0, tokensIn: null, tokensOut: null, cachedTokens: null, reasoningTokens: null };
   if (usage && !usage.models.includes(model)) usage.models.push(model);
   console.log(`[LLM] ${stage} request (model: ${model}, cycle ${cycle + 1})`);
-  const thinkingDirective = "Keep internal deliberation brief and direct; invest detail into the concrete JSON specification itself.";
+  const thinkingDirective = "Before writing, trace each requested workflow from actor and trigger through state change to observable result. Check authorization, failure and recovery where relevant. Resolve conflicts using explicit answers and exclusions. Mark unknown policies as open. Output only the final artifact, with no analysis or repeated background.";
   const basePayload = {
     model,
     messages: [
@@ -563,11 +576,11 @@ async function attemptOnce<T>(
     // A malformed patch must not replace the full draft used by the next repair.
     if (decoded && typeof decoded === 'object' && 'patch' in decoded && previousDraft) draft = previousDraft;
     const raw = options.stage === 'review' ? decoded : mergeGenerationPatch(decoded, previousDraft);
-    draft = JSON.stringify(raw);
+    if (previousDraft) draft = JSON.stringify(raw);
     const value = schema.parse(normalizeGenerationOutput(options.stage ?? "outline", normalize(raw), options.preferNonStream === true));
     const issues = options.validate?.(value) ?? [];
-    draft = JSON.stringify(value);
     if (issues.length > 0) {
+      draft = JSON.stringify(value);
       throw new QualityError(issues);
     }
     metric.status = "accepted";
@@ -577,7 +590,7 @@ async function attemptOnce<T>(
     if (error instanceof QualityError) metric.validationIssues = error.issues.slice(0, 24);
     else if (error instanceof z.ZodError) {
       metric.validationIssues = schemaRepairFeedback(error);
-      console.warn(`[LLM] ${options.stage ?? "outline"} schema issues`, JSON.stringify(schemaRepairFeedback(error)), String(draft ?? "").slice(0, 700));
+      console.warn(`[LLM] ${options.stage ?? "outline"} schema issues`, JSON.stringify(schemaRepairFeedback(error)));
     }
     else if (error instanceof LLMOutputTruncatedError) metric.validationIssues = [error.reasoningStarved ? "Reasoning tokens consumed the output limit before completing JSON" : "Provider reached its output limit before completing JSON"];
     else if (error instanceof LLMStreamInterruptedError) {
@@ -605,6 +618,9 @@ async function callLlm<T>(schema: z.ZodType<T>, prompt: string, usage?: LlmUsage
         return await callLlmUncached(schema, prompt, sectionUsage, options);
       } catch (error) {
         if (error instanceof GenerationPaused || !options.fallback) throw error;
+        if (generationSliceDeadline() !== undefined || options.stage === "discovery" || options.stage === "outline") {
+          throw error instanceof GenerationOutputRejected ? error : new RequiredSectionFailed(error);
+        }
         console.warn(`[LLM] ${options.stage ?? "outline"} using deterministic fallback after all models failed`);
         return options.fallback();
       }
@@ -670,7 +686,7 @@ async function callLlmUncached<T>(schema: z.ZodType<T>, prompt: string, usage?: 
           console.warn(`[LLM] ${entry.model} ${options.stage ?? "outline"} gagal validasi, coba perbaiki bagian ini`);
           continue;
         }
-        if (activeEntries.length === 1 && cycle === 0 && error instanceof Error && Date.now() + 10_000 < entryOptions.deadline!) {
+        if (!(error instanceof Error && /HTTP (?:400|401|403|404|422|530)\b/.test(error.message)) && activeEntries.length === 1 && cycle === 0 && error instanceof Error && Date.now() + 10_000 < entryOptions.deadline!) {
           truncatedRetry = false;
           feedback = error instanceof LLMStreamInterruptedError
             ? ["The previous provider stream was interrupted. Return one complete valid JSON object without relying on the cut-off response."]
@@ -720,7 +736,7 @@ async function regenerateDiagram(
     if (!clean) return null;
     return `\`\`\`mermaid\n${clean}\n\`\`\``;
   } catch (error) {
-    if (error instanceof GenerationPaused) throw error;
+    propagateSectionFailure(error);
     console.warn(`[generate] regenerasi diagram ${kind} gagal:`, error instanceof Error ? error.message : error);
     return null;
   }
@@ -824,9 +840,9 @@ async function generateFastFreePlan(input: {
       fastSpecSchema,
       `Brief: ${brief}\n${stackHint}${answersBlock}\n\n${styleRule}\nExtract a concise product specification grounded in this brief: short brand title (preserve an explicit name exactly, omit taglines), 1-2 sentence problem, 2-4 audiences, 2-4 outcomes, 4-8 core requirements (R01..R08, 1 sentence each), 1-3 open decisions (no invented numbers), 2-6 core entities with key fields, assumptions, and chosen stack. Format: {"title":"...","problem":"...","audiences":["..."],"outcomes":["..."],"requirements":[{"id":"R01","statement":"..."}],"decisions":[{"id":"D01","topic":"...","status":"open","value":"..."}],"entities":[{"name":"entity_name","fields":["id","..."]}],"assumptions":[],"stack":[]}`,
       usage,
-      { stage: "discovery", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 80_000, fallback: fallbackSpec },
+      { stage: "discovery", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 80_000, validate: value => value.title.trim() && value.requirements.length >= 2 ? [] : ["Provide a product title and distinct, actionable requirements."], fallback: fallbackSpec },
     ).catch(error => {
-      if (error instanceof GenerationPaused) throw error;
+      propagateSectionFailure(error);
       console.warn("[generate] fast spec fallback:", error instanceof Error ? error.message : error);
       return fallbackSpec();
     }),
@@ -834,9 +850,17 @@ async function generateFastFreePlan(input: {
       fastFeaturesSchema,
       `${enforcedBrief}\n${stackHint}${answersBlock}\n\n${styleRule}\nDesign ${limits.features[0]} to ${maxFastPhases} distinct workflow phases (features) for this product, with ${limits.subFeatures[0]} to ${limits.subFeatures[0] + 1} concise, testable sub-features per phase (final phase gets ${limits.subFeatures[0] - 1} sub-features because QA is added by server). Keep each description/tujuan to 1 crisp sentence and each selesai_bila list to 2 observable criteria. Tag with R01, R02, etc. Do not invent numbers. Format: {"features":[{"title":"...","icon":"...","description":"...","tujuan":"...","selesai_bila":["...","..."],"priority":"high","requirement_ids":["R01"],"sub_features":[{"title":"...","tujuan":"...","selesai_bila":["...","..."],"requirement_ids":["R01"]}]}]}`,
       usage,
-      { stage: "subfeatures", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 85_000, fallback: fallbackFeatures },
+      { stage: "subfeatures", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 85_000, validate: value => {
+        const issues: string[] = [];
+        if (value.features.length < limits.features[0]) issues.push("Provide at least " + limits.features[0] + " distinct workflow phases.");
+        for (const [i, phase] of value.features.entries()) {
+          const minimum = limits.subFeatures[0] - Number(i === value.features.length - 1);
+          if (phase.sub_features.length < minimum) issues.push("Phase " + (i + 1) + " needs " + minimum + " testable capabilities.");
+        }
+        return issues;
+      }, fallback: fallbackFeatures },
     ).catch(error => {
-      if (error instanceof GenerationPaused) throw error;
+      propagateSectionFailure(error);
       console.warn("[generate] fast features fallback:", error instanceof Error ? error.message : error);
       return fallbackFeatures();
     }),
@@ -851,13 +875,12 @@ async function generateFastFreePlan(input: {
       ? "The fast plan uses a deterministic fallback. Review it before implementation."
       : "Plan fast memakai fallback deterministik. Tinjau sebelum implementasi.");
   }
-  const fill = fallbackFeatures();
   const candidates: FastPlanFeature[] = featuresResult.features.slice(0, limits.features[1]).map(feature => ({
     ...feature,
     sub_features: [...(feature.sub_features ?? [])],
   }));
   const seen = new Set(candidates.map(feature => feature.title.trim().toLowerCase()));
-  for (const feature of fill.features) {
+  for (const feature of candidates.length < limits.features[0] ? fallbackFeatures().features : []) {
     if (candidates.length >= limits.features[0]) break;
     if (seen.has(feature.title.trim().toLowerCase())) continue;
     seen.add(feature.title.trim().toLowerCase());
@@ -966,19 +989,19 @@ async function generateFastFreePlan(input: {
       `Product context: ${context}\n\n${styleRule}\nWrite a concise, product-specific system architecture in 2-3 paragraphs (component responsibilities, end-to-end data flow, auth & error recovery) plus a compact Mermaid flowchart matching the real product components. Return raw Mermaid without backtick fences. Format: {"paragraphs":["...","..."],"mermaid":"flowchart TD\\n..."}`,
       usage,
       { stage: "architecture", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 80_000, fallback: fallbackSection as () => z.infer<typeof archSchema> },
-    ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
+    ).catch(error => { propagateSectionFailure(error); return null; }),
     callLlm(
       dbSchema,
       `Product context: ${context}\n\n${styleRule}\nWrite a concise, product-specific database schema blueprint (3-6 core tables, 5-8 compact 1-line column declarations with types per table, keys/constraints, relationships, 3-5 data invariants, and a compact Mermaid erDiagram matching those tables). Return raw Mermaid without backtick fences. Format: {"invariants":["..."],"tables":[{"name":"...","purpose":"...","fields":["id uuid PK"],"constraints":[],"relationships":[],"supporting":false,"requirementIds":["R01"],"parentEntities":[]}],"mermaid":"erDiagram\\n..."}`,
       usage,
       { stage: "database", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 80_000, fallback: fallbackSection as () => z.infer<typeof dbSchema> },
-    ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
+    ).catch(error => { propagateSectionFailure(error); return null; }),
     callLlm(
       reqSchema,
       `Product context: ${context}\n\n${styleRule}\nWrite concise, product-specific user flows (covering every requirement ID and key error paths), 6-10 concrete functional requirements prefixed with [Rxx], 4-6 observable non-functional requirements (no invented numeric SLAs), and 1-sentence rationale per stack item. Format: {"user_flow":[{"title":"...","requirementIds":["R01"],"steps":["..."]}],"requirements":{"fungsional":["[R01] ..."],"non_fungsional":["..."]},"tech_stack":[{"name":"...","desc":"..."}]}`,
       usage,
-      { stage: "requirements", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 80_000, fallback: fallbackSection as () => z.infer<typeof reqSchema> },
-    ).catch(error => { if (error instanceof GenerationPaused) throw error; return null; }),
+      { stage: "requirements", providers, preferNonStream, maxModels: 2, deadline: Date.now() + 80_000, validate: draft => draft.requirements.fungsional.length >= 2 && draft.user_flow.length ? [] : ["Provide at least two functional requirements and one end-to-end workflow."], fallback: fallbackSection as () => z.infer<typeof reqSchema> },
+    ).catch(error => { propagateSectionFailure(error); return null; }),
   ]);
   const fallbackReqs = fallbackRequirements(productSpec, candidates, resolvedStack, language);
   const requirementData = reqData && reqData.requirements.fungsional.length >= 2 && reqData.user_flow.length >= 1
@@ -1187,7 +1210,7 @@ export async function generatePlanStructure(
         return fallbackProductSpec(brief, contextAnswers ?? [], handoff.language);
       } });
   } catch (error) {
-    if (error instanceof GenerationPaused) throw error;
+    propagateSectionFailure(error);
     console.warn("[generate] discovery fallback:", error instanceof Error ? error.message : error);
     structureWarnings.push(handoff.language === "en"
       ? "The discovery contract uses a deterministic fallback. Review the requirements before implementation."
@@ -1238,7 +1261,7 @@ export async function generatePlanStructure(
     } },
   );
   } catch (error) {
-    if (error instanceof GenerationPaused) throw error;
+    propagateSectionFailure(error);
     console.warn("[generate] outline fallback:", error instanceof Error ? error.message : error);
     structureWarnings.push(handoff.language === "en"
       ? "The phase outline uses a deterministic fallback. Review the phase boundaries before implementation."
@@ -1286,7 +1309,7 @@ export async function generatePlanStructure(
     stack: one.stack,
     clientPlatformRule: "Keep the delivery platform from the brief and confirmed answers. A responsive website is not a native mobile app. For web-only products, label the client Browser or Web Client in prose and diagrams; do not introduce a native app or a future mobile roadmap.",
     qualityRules: "Preserve requested workflows first. A distinct supporting capability is allowed when it directly completes an existing user or operator workflow; explain its purpose and label it as a supporting proposal. Respect explicit exclusions. Do not pad counts with unrelated modules. Put cross-cutting implementation work inside concrete capabilities and tasks. Treat technology, policies and third-party providers not specified by the user as proposals, never confirmed facts.",
-    features: stage1Features.map(({ title, description, tujuan, selesai_bila }) => ({ title, description, tujuan, selesai_bila })),
+    features: stage1Features.map(({ title, requirement_ids }) => ({ title, requirement_ids })),
   });
   type SubfeatureCandidate = z.infer<typeof stage2Schema>["features"][number]["sub_features"][number];
   const cleanSubfeatures = (
@@ -1387,7 +1410,7 @@ export async function generatePlanStructure(
         } },
       );
       } catch (error) {
-        if (error instanceof GenerationPaused) throw error;
+        propagateSectionFailure(error);
         console.warn("[generate] subfeature fallback:", error instanceof Error ? error.message : error);
         structureWarnings.push(handoff.language === "en"
           ? "Some capabilities use deterministic fallbacks. Review those phases before implementation."
@@ -1428,7 +1451,7 @@ export async function generatePlanStructure(
             } },
           );
           } catch (error) {
-            if (error instanceof GenerationPaused) throw error;
+            propagateSectionFailure(error);
             structureWarnings.push(handoff.language === "en"
               ? "A capability supplement failed; deterministic coverage was used for the missing capability."
               : "Suplemen kapabilitas gagal; cakupan deterministik dipakai untuk kapabilitas yang kurang.");
@@ -1501,7 +1524,7 @@ export async function generatePlanStructure(
         return null as unknown as z.infer<typeof archSchema>;
       } },
     ).catch((error) => {
-      if (error instanceof GenerationPaused) throw error;
+      propagateSectionFailure(error);
       console.warn("[generate] architecture fallback:", error instanceof Error ? error.message : error);
       structureWarnings.push(handoff.language === "en" ? "Architecture uses a deterministic fallback. Review it before implementation." : "Arsitektur memakai fallback deterministik. Tinjau sebelum implementasi.");
       return null;
@@ -1522,7 +1545,7 @@ export async function generatePlanStructure(
         return null as unknown as z.infer<typeof dbSchema>;
       } },
     ).catch((error) => {
-      if (error instanceof GenerationPaused) throw error;
+      propagateSectionFailure(error);
       console.warn("[generate] database fallback:", error instanceof Error ? error.message : error);
       structureWarnings.push(handoff.language === "en" ? "Database schema uses a deterministic fallback. Review it before implementation." : "Database schema memakai fallback deterministik. Tinjau sebelum implementasi.");
       return null;
@@ -1560,7 +1583,7 @@ export async function generatePlanStructure(
         return fallbackRequirements(productSpec, stage1Features, one.stack, handoff.language);
       } },
     ).catch((error) => {
-      if (error instanceof GenerationPaused) throw error;
+      propagateSectionFailure(error);
       console.warn("[generate] requirements fallback:", error instanceof Error ? error.message : error);
       structureWarnings.push(handoff.language === "en" ? "Requirements and flows use a deterministic fallback. Review them before implementation." : "Requirements dan flow memakai fallback deterministik. Tinjau sebelum implementasi.");
       return null;
@@ -1773,7 +1796,7 @@ export async function generateTasksForFeature(
   const targetTitles = new Map(targets.map(target => [target.id, target.title]));
   const result = await callLlm(
     taskSchemaForPhase(featureIndex + 1),
-    `Product context: ${JSON.stringify({ brief, productSpec: scopedSpec, requirementIds: context?.requirementIds, featureTitle, featureDescription: context?.featureDescription, featureGoal: context?.featureGoal, featureCriteria: context?.featureCriteria, subFeatures: targets, requirements: scopedSpec ? undefined : context?.requirements, stack: context?.stack })}\n${ideaBlock}\nKamu adalah tech lead senior. Buat task untuk fitur ini saja dengan pendekatan kritis:\n${styleRule}\n1. ${taskBudgetRule} Tiap task harus spesifik dan menelusur ke tujuan serta kriteria selesai subfitur yang bersangkutan.${reservedQa ? ` Four ${QA_COPY[handoff.language].subFeature} tasks are added by the server afterward; do not count them in this response.` : ""}\n2. Setiap sub-fitur harus mendapat minimal satu task yang relevan.\n3. Tiap judul task maksimal 60 karakter, diawali kata kerja, tanpa mengulang nama fitur.\n4. Sertakan validasi, error path, integrasi dan pengujian yang relevan, tanpa task generik yang hanya mengisi jumlah.\n5. Server assigns t1, t2, ... by array order and supplies the phase. Omit id, phase, feature and empty page/deps.\n6. Dependency hanya merujuk task dalam daftar ini yang harus selesai lebih dulu, tanpa siklus. Task paralel memakai deps [].\n7. Urutan logis layer: frontend -> backend -> qa.\n8. Every task MUST include detail: {objective,requirementIds,deliverables,acceptanceCriteria,tests:[{scenario,action,expected}],prerequisiteRequirementIds}. Keep detail concise, at most 3 items per list. Every owned requirement needs implementation. Treat each canonical requirement.verification list as an exact checklist: for EACH listed scenario, include a tests entry with that exact scenario label, a concrete action and expected result in a task tagged with that requirement ID. Cover the checklist across multiple tasks when needed; failure tests do not replace success or concurrency tests. prerequisiteRequirementIds may ONLY contain dependsOn IDs declared for those requirements in the canonical contract; do not add out-of-scope requirements. Unknown numeric policies stay open. Write acceptanceCriteria using the confirmed duration or symbolic boundaries such as just before/after the configured cutoff, shorter/longer than the confirmed booking duration, or a configured valid/invalid value. Do not add sample durations or percentages to acceptanceCriteria. Only tests.action may use explicitly labelled fixture values; never promote fixture durations or computed example percentages into policy defaults.\n9. Setiap task wajib field: sub_feature (stable ID S01, S02, etc. from the supplied subfeature list; never invent or skip an ID), title, layer (frontend/backend/qa), page (optional path), deps (only earlier IDs such as t1). JANGAN tulis field feature.\n\nFormat: {"tasks":[{"sub_feature":"S01","title":"...","layer":"frontend","detail":{"objective":"observable product outcome","requirementIds":["R01"],"deliverables":["concrete implementation artifact"],"acceptanceCriteria":["observable behavior under a named trigger"],"tests":[{"scenario":"success","action":"specific user action or input","expected":"concrete observable result"}],"prerequisiteRequirementIds":[]}}]}`,
+    `Product context: ${JSON.stringify({ brief, productSpec: scopedSpec, requirementIds: context?.requirementIds, featureTitle, featureDescription: context?.featureDescription, featureGoal: context?.featureGoal, featureCriteria: context?.featureCriteria, subFeatures: targets, requirements: scopedSpec ? undefined : context?.requirements, stack: context?.stack })}\n${ideaBlock}\nKamu adalah tech lead senior. Buat task untuk fitur ini saja dengan pendekatan kritis:\n${styleRule}\n1. ${taskBudgetRule} Tiap task harus spesifik dan menelusur ke tujuan serta kriteria selesai subfitur yang bersangkutan.${reservedQa ? ` Four ${QA_COPY[handoff.language].subFeature} tasks are added by the server afterward; do not count them in this response.` : ""}\n2. Setiap sub-fitur harus mendapat minimal satu task yang relevan.\n3. Tiap judul task maksimal 60 karakter, diawali kata kerja, tanpa mengulang nama fitur.\n4. Sertakan validasi, error path, integrasi dan pengujian yang relevan, tanpa task generik yang hanya mengisi jumlah.\n5. Server assigns t1, t2, ... by array order and supplies the phase. Omit id, phase, feature and empty page/deps.\n6. Dependency hanya merujuk task dalam daftar ini yang harus selesai lebih dulu, tanpa siklus. Task paralel memakai deps [].\n7. Urutan logis layer: frontend -> backend -> qa.\n8. Every task MUST include detail: {goal,req,outputs,checks,tests:[{scenario,action,expected}]}. goal = observable objective, req = owned requirement IDs, outputs = deliverables, checks = acceptance criteria. Omit needs when there are no prerequisites. Keep detail concise, at most 3 items per list. Every owned requirement needs implementation. Treat each canonical requirement.verification list as an exact checklist: for EACH listed scenario, include a tests entry with that exact scenario label, a concrete action and expected result in a task tagged with that requirement ID. Cover the checklist across multiple tasks when needed; failure tests do not replace success or concurrency tests. needs may ONLY contain dependsOn IDs declared for those requirements in the canonical contract; do not add out-of-scope requirements. Unknown numeric policies stay open. Write checks using the confirmed duration or symbolic boundaries such as just before/after the configured cutoff, shorter/longer than the confirmed booking duration, or a configured valid/invalid value. Do not add sample durations or percentages to checks. Only tests.action may use explicitly labelled fixture values; never promote fixture durations or computed example percentages into policy defaults.\n9. Setiap task wajib field: sub_feature (stable ID S01, S02, etc. from the supplied subfeature list; never invent or skip an ID), title, layer (frontend/backend/qa), page (optional path), deps (only earlier IDs such as t1). JANGAN tulis field feature.\n\nFormat: {"tasks":[{"sub_feature":"S01","title":"...","layer":"frontend","detail":{"goal":"observable product outcome","req":["R01"],"outputs":["concrete implementation artifact"],"checks":["observable behavior under a named trigger"],"tests":[{"scenario":"success","action":"specific user action or input","expected":"concrete observable result"}]}}]}`,
     usage,
     { stage: "tasks", deadline: Date.now() + (tier === "pro" ? 90_000 : 55_000), preferNonStream: context?.preferNonStream, deepReasoning: tier === "pro", validate: (draft) => {
       for (const task of draft.tasks) task.sub_feature = targetTitles.get(task.sub_feature) ?? task.sub_feature;

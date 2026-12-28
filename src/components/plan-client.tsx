@@ -98,6 +98,7 @@ function ViewTabs({ view, setView, pillId }: { view: ViewKey; setView: (v: ViewK
 export function PlanClient({ plan: initialPlan, tier = "free" }: { plan: Plan; tier?: "free" | "pro" }) {
   const language = useUiLanguage();
   const reducedMotion = useReducedMotion();
+  const [tasksPaused, setTasksPaused] = useState(false);
   const [generationPaused, setGenerationPaused] = useState(false);
   const [retryingStructure, setRetryingStructure] = useState(false);
   const [plan, setPlan] = useState(initialPlan);
@@ -153,7 +154,8 @@ export function PlanClient({ plan: initialPlan, tier = "free" }: { plan: Plan; t
         // masih ada fase kosong maupun saat semua fase sudah terisi tapi status
         // belum sempat difinalisasi) agar tidak pernah perlu refresh manual.
         // Server idempoten: lease + skip fitur yang sudah berisi task.
-        if (data.status === "generating" && Date.now() - genAllKickAt.current > 20_000) {
+        setTasksPaused(data.tasksPaused === true);
+        if (data.status === "generating" && !data.tasksPaused && Date.now() - genAllKickAt.current > 20_000) {
           genAllKickAt.current = Date.now();
           fetch(`/api/plans/${plan.id}/generate-all${await userQs()}`, {
             method: "POST",
@@ -377,6 +379,19 @@ export function PlanClient({ plan: initialPlan, tier = "free" }: { plan: Plan; t
         </div>
       </div>
 
+      {tasksPaused && plan.status === "generating" && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3 text-sm text-slate-300">
+        <p>{language === "en" ? "AI couldn’t finish the tasks. Your PRD and completed phases are saved." : "AI belum bisa menyelesaikan task. PRD dan fase yang selesai sudah tersimpan."}</p>
+        <button disabled={retryingStructure} className="rounded-md border border-white/20 px-4 py-2 text-white disabled:opacity-50" onClick={async () => {
+          setRetryingStructure(true);
+          try {
+            const response = await fetch(`/api/plans/${plan.id}/generate-all${await userQs()}`, { method: "POST", headers: { "x-resume-tasks": "1" } });
+            if (!response.ok) throw new Error();
+            genAllKickAt.current = Date.now();
+          } catch {
+            setNotice(language === "en" ? "Couldn’t restart tasks. Try again later." : "Task belum bisa dilanjutkan. Coba lagi nanti.");
+          } finally { setRetryingStructure(false); }
+        }}>{language === "en" ? "Retry unfinished tasks" : "Coba lagi task yang tersisa"}</button>
+      </div>}
       {generationPaused && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3 text-sm text-slate-300">
         <p>{language === "en" ? "Generation paused. Accepted sections are saved and your allowance was restored." : "Pembuatan terhenti. Bagian yang selesai tersimpan dan kuota sudah dikembalikan."}</p>
         <button disabled={retryingStructure} className="rounded-md border border-white/20 px-4 py-2 text-white disabled:opacity-50" onClick={async () => {

@@ -1060,3 +1060,16 @@ test("alignFastPlanRequirements prevents duplicate cloned requirements and assig
   assert.deepEqual(parallelPhases[2].sub_features[0].requirement_ids, ["R03"]);
   assert.deepEqual(parallelPhases[2].sub_features[1].requirement_ids, ["R04"]);
 });
+
+for (const tier of ["free", "pro"] as const) {
+  test(tier + " does not save template sections when the AI gateway is down", async () => {
+    const { generate, requests } = loadGenerateWithHandler(() => new Response("Origin unavailable", { status: 530 }));
+    const checkpoint = checkpoints.emptyGenerationCheckpoint();
+    await assert.rejects(checkpoints.runGenerationSlice(checkpoint, async () => {}, () =>
+      generate.generatePlanStructure("Plan a library reservation app", { mode: "auto" }, [], tier,
+        { language: "en" }, { fastFree: tier === "free", startedAtMs: Date.now() }), { concurrency: 6 }),
+      {name: "ProviderConfigurationError"});
+    assert.equal(requests.length, tier === "free" ? 2 : 1);
+    assert.equal(Object.keys(checkpoint.entries).length, 0);
+  });
+}

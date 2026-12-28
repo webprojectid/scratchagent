@@ -9,7 +9,6 @@ import { apiText } from "@/lib/ui-messages";
 import { NextResponse } from "next/server";
 import { accessPlan, getRequestUser } from "@/lib/api-auth";
 import { generateTasksForFeature, getFailedGenerationUsage, buildTaskRef, sanitizeDeps, assignTasksToSubFeatures } from "@/lib/generate";
-import { fallbackTasks } from "@/lib/generation-fallback";
 
 // Satu fitur bisa makan 1-3 menit dengan failover — beri jendela penuh.
 export const maxDuration = 300;
@@ -107,16 +106,14 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
       }), 210_000, "Task generation exceeded its time budget");
       } catch (error) {
         const failed = getFailedGenerationUsage(error);
-        if (failed) {
-          await appendPlanGenerationMetrics(plan.id, failed.requests ?? []);
-          await recordUsage(user!.userId, plan.tier ?? 'free', plan.id, failed, "tasks-failed");
-        }
-        console.warn(`[generate-tasks] feature ${featureIndex} fallback:`, error instanceof Error ? error.message : error);
-        const ownedRequirements = (plan.productSpec?.requirements ?? []).filter(requirement => feature.requirementIds?.includes(requirement.id));
-        tasks = fallbackTasks(feature.title, subTitles, plan.tier ?? "free", featureIndex, reservedQa, plan.generationSettings?.language, ownedRequirements).map(task => ({
-          ...task,
-          feature: feature.title,
-        }));
+        await appendPlanGenerationMetrics(plan.id, [...(failed?.requests ?? []), {
+          id: crypto.randomUUID(), stage: "task-pause-" + featureIndex, model: failed?.models.at(-1) ?? "unavailable",
+          status: "failed", startedAt: new Date().toISOString(), durationMs: 0,
+          httpStatus: failed?.requests?.at(-1)?.httpStatus ?? null, requestId: null,
+          repair: false, tokensIn: null, tokensOut: null, cachedTokens: null, reasoningTokens: null,
+        }]);
+        if (failed) await recordUsage(user!.userId, plan.tier ?? "free", plan.id, failed, "tasks-failed");
+        return NextResponse.json({ error: "Task generation paused. Your PRD is saved." }, { status: 503 });
       }
       if (result) {
         tasks = result.tasks;

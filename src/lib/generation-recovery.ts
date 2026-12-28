@@ -3,6 +3,7 @@ export interface GenerationFailure {
   paused: boolean;
   retryAt: number;
   message: string;
+  code?: "AI_UNAVAILABLE";
 }
 
 export function nextGenerationFailure(previous?: GenerationFailure, now = Date.now()): GenerationFailure {

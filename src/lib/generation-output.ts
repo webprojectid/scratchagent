@@ -23,6 +23,8 @@ const aliases: Record<string, string> = {
   source_quote: 'sourceQuote', out_of_scope: 'outOfScope', release_checks: 'releaseChecks',
 };
 const detailAliases: Record<string, string> = {
+  goal: 'objective', req: 'requirementIds', outputs: 'deliverables',
+  checks: 'acceptanceCriteria', needs: 'prerequisiteRequirementIds',
   requirement_ids: 'requirementIds', requirementids: 'requirementIds',
   acceptance_criteria: 'acceptanceCriteria', acceptancecriteria: 'acceptanceCriteria',
   prerequisite_requirement_ids: 'prerequisiteRequirementIds',

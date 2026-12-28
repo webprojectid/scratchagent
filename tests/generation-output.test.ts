@@ -127,3 +127,13 @@ test('supporting table aliases retain exact parent and requirement metadata', ()
 });
 
 
+
+test("compact task details expand to the existing export contract without changing validation data", () => {
+  const tests = [{ scenario: "failure", action: "Submit an invalid booking", expected: "No reservation is saved" }];
+  const detail = { goal: "Avoid duplicate bookings", req: ["R02"], outputs: ["Reservation guard"], checks: ["Reject an occupied slot"], tests, needs: ["R01"] };
+  const result = normalizeGenerationOutput("tasks", { tasks: [{ sub_feature: "S01", detail }] }) as { tasks: { detail: unknown }[] };
+  assert.deepEqual(result.tasks[0].detail, {
+    objective: detail.goal, requirementIds: detail.req, deliverables: detail.outputs,
+    acceptanceCriteria: detail.checks, tests, prerequisiteRequirementIds: detail.needs,
+  });
+});

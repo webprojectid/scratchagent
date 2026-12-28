@@ -150,3 +150,15 @@ test("three failures pause generation, refund exactly once and retain its checkp
   assert.equal(fixture.calls.filter(call => call.kind === "refund").length, 1);
   assert.equal(fixture.calls.some(call => call.kind === "delete" || call.kind === "clear"), false);
 });
+
+test("a configuration failure pauses immediately and refunds once", async () => {
+  const failure = new Error("AI section unavailable");
+  failure.name = "ProviderConfigurationError";
+  const fixture = scheduler(failure);
+  await fixture.schedule(job);
+  await fixture.run();
+  const saved = fixture.savedWork() as {failure: recovery.GenerationFailure};
+  assert.equal(saved.failure.paused, true);
+  assert.equal(fixture.calls.filter(call => call.kind === "refund").length, 1);
+  assert.equal(fixture.calls.some(call => call.kind === "finalize"), false);
+});

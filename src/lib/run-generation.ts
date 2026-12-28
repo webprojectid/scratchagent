@@ -128,6 +128,11 @@ export async function scheduleGeneration(job: GenerationJob, tryNo = 1): Promise
           if (!work) return;
           const madeProgress = Object.keys(work.checkpoint.entries).length > acceptedBefore;
           const failure = nextGenerationFailure(madeProgress ? undefined : work.failure);
+          if (error && typeof error === "object" && "name" in error && error.name === "ProviderConfigurationError") {
+            failure.paused = true;
+            failure.code = "AI_UNAVAILABLE";
+            failure.message = "The AI provider is unavailable. Your saved sections are safe and the allowance was restored.";
+          }
           if (error instanceof GenerationOutputRejected) {
             failure.paused = true;
             failure.message = `The ${error.stage} section needs correction. Accepted sections are saved and allowance restored.`;

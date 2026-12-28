@@ -6,7 +6,7 @@ import ts from "typescript";
 import { NextResponse } from "next/server";
 
 test("task invocations run one batch and a later invocation resumes only missing phases", async () => {
-  const plan = { id: "fixture", userId: "owner", status: "generating", features: Array.from({ length: 15 }, () => ({ subFeatures: [{ tasks: [] as unknown[] }] })) };
+  const plan = { generationMetrics: [{stage:"task-pause-0"}], id: "fixture", userId: "owner", status: "generating", features: Array.from({ length: 15 }, () => ({ subFeatures: [{ tasks: [] as unknown[] }] })) };
   const requests: number[] = [];
   let background: (() => Promise<void>) | undefined;
   let releases = 0;
@@ -27,12 +27,14 @@ test("task invocations run one batch and a later invocation resumes only missing
     requests.push(index); plan.features[index].subFeatures[0].tasks.push({ ref: `T${index}` });
     return Response.json({ ok: true });
   } });
-  const invoke = async () => {
-    await fixtureModule.exports.POST(new Request("https://example.test/api/plans/fixture/generate-all?userId=local%40example.test", { method: "POST", headers: { Authorization: "Bearer fixture" } }), { params: Promise.resolve({ planId: "fixture" }) });
-    assert.ok(background); await background();
+  const invoke = async (resume = false) => {
+    background = undefined;
+    await fixtureModule.exports.POST(new Request("https://example.test/api/plans/fixture/generate-all?userId=local%40example.test", { method: "POST", headers: { Authorization: "Bearer fixture", ...(resume ? { "x-resume-tasks": "1" } : {}) } }), { params: Promise.resolve({ planId: "fixture" }) });
+    if (background) await (background as () => Promise<void>)();
   };
-  await invoke(); assert.deepEqual(requests, [0, 1, 2, 3, 4, 5, 6, 7]);
+  await invoke(); assert.deepEqual(requests, []);
+  await invoke(true); assert.deepEqual(requests, [0, 1, 2, 3, 4, 5, 6, 7]);
   await invoke(); assert.deepEqual(requests, Array.from({ length: 15 }, (_, index) => index));
   await invoke(); assert.equal(plan.status, "ready");
-  assert.equal(releases, 3);
+  assert.equal(releases, 2, "Paused and completed plans do not claim a new lease");
 });

@@ -68,7 +68,7 @@ async function generateAllTasks(planId: string, userId: string, authHeaders: Rec
                 signal: AbortSignal.timeout(phaseBudget + 15_000),
               });
               const data = await res.json().catch(() => null);
-              if (res.status === 429) rateLimited = true;
+              if (res.status === 429 || res.status === 503) rateLimited = true;
               if (data?.error) {
                 console.warn(`[generate-all] F${featureIndex + 1} error:`, data.error);
               }
@@ -114,6 +114,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
     if (plan.status !== "generating") {
       return NextResponse.json({ ok: true, alreadyDone: true, status: plan.status });
     }
+
+    if (request.headers.get("x-resume-tasks") !== "1" && plan.generationMetrics?.some(metric => {
+      const match = /^task-pause-(\d+)$/.exec(metric.stage);
+      const phase = match && plan.features[Number(match[1])];
+      return phase && !featureHasTasks(phase);
+    })) return NextResponse.json({ paused: true });
 
     const lease = await claimGeneration(planId, "tasks");
     if (!lease) {

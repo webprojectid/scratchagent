@@ -128,7 +128,9 @@ export default function Generate() {
         pollFailures = 0;
         if (pj.generationFailure?.paused) {
           cleanup();
-          setError(ui("Pembuatan terhenti. Bagian yang selesai tersimpan dan kuota sudah dikembalikan."));
+          setError(pj.generationFailure.code === "AI_UNAVAILABLE"
+            ? language === "en" ? "The AI provider is unavailable. Your work is saved and your allowance was restored." : "Layanan AI tidak tersedia. Progres tersimpan dan kuota dikembalikan."
+            : ui("Pembuatan terhenti. Bagian yang selesai tersimpan dan kuota sudah dikembalikan."));
           return;
         }
         if (pj.generationProgress) {
